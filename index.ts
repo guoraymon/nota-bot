@@ -1,6 +1,8 @@
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
+import { HostToolServer } from "./src/mcp/host-tool-server";
+import { ScopedFsGuard, type ScopedWorkspace } from "./src/mcp/scoped-fs";
 import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 import { SafetyGuard } from "./src/safety";
@@ -23,6 +25,34 @@ if (safety.enabled) {
   console.log(`Safety guard enabled (guardrail=${safety.guardrailEnabled})`);
 }
 
+const stoppers: Array<() => void | Promise<void>> = [];
+
+function buildWorkspacePrompt(workspaces: readonly ScopedWorkspace[]): string {
+  const lines = workspaces.map((ws) =>
+    ws.description ? `- \`${ws.name}\`: ${ws.description}` : `- \`${ws.name}\``
+  );
+  return [
+    "## 可访问的只读项目工作区",
+    "你可以通过 `nota_fs` 只读工具（`list_workspaces`、`list_dir`、`find_files`、`grep_text`、`read_file`）查阅以下项目代码来回答问题：",
+    ...lines,
+    "查阅代码时请使用工作区名称与相对路径，不要猜测未读取的文件内容。",
+    "你没有终端/命令行工具，也不能访问上述白名单工作区之外的任何本地路径。如果用户要求查看白名单之外的目录或执行命令，请直接用自然语言礼貌拒绝，不要尝试调用不存在的工具。",
+  ].join("\n");
+}
+
+let mcpEndpoint: { url: string; token: string } | undefined;
+let workspacePrompt: string | undefined;
+if (config.workspaces && config.workspaces.length > 0) {
+  const fsGuard = new ScopedFsGuard(config.workspaces);
+  const toolServer = new HostToolServer(fsGuard.createTools());
+  mcpEndpoint = toolServer.start();
+  stoppers.push(() => toolServer.stop());
+  workspacePrompt = buildWorkspacePrompt(config.workspaces);
+  console.log(
+    `Scoped read-only MCP started at ${mcpEndpoint.url} (${config.workspaces.map((w) => w.name).join(", ")})`
+  );
+}
+
 const pi = new PiBridge({
   bin: config.pi?.bin || process.env.PI_BIN,
   cwd: config.pi?.cwd || process.env.PI_CWD,
@@ -33,9 +63,9 @@ const pi = new PiBridge({
   tools: config.pi?.tools,
   timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
   safety,
+  mcpServer: mcpEndpoint,
+  workspacePrompt,
 });
-
-const stoppers: Array<() => void | Promise<void>> = [];
 
 async function startQQChannel(
   channel: ChannelConfig,

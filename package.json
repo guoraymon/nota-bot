@@ -4,7 +4,8 @@
   "type": "module",
   "private": true,
   "scripts": {
-    "typecheck": "bun check"
+    "typecheck": "bun check",
+    "smoke:mcp": "bun run scripts/smoke-mcp.ts"
   },
   "devDependencies": {
     "@types/bun": "latest"

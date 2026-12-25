@@ -141,16 +141,19 @@ export class HostToolServer {
         const name = wire.params?.name;
         const tool = name ? this.tools.get(name) : undefined;
         if (!tool) {
+          console.warn(`[MCP] unknown tool: ${name ?? "(empty)"}`);
           return {
             content: [{ type: "text", text: `Unknown tool: ${name ?? "(empty)"}` }],
             isError: true,
           };
         }
         try {
+          console.log(`[MCP] tools/call ${name} ${JSON.stringify(wire.params?.arguments ?? {})}`);
           const text = await tool.handler(wire.params?.arguments ?? {});
           return { content: [{ type: "text", text }] };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
+          console.warn(`[MCP] tools/call ${name} failed: ${message}`);
           return {
             content: [{ type: "text", text: `Error: ${message}` }],
             isError: true,

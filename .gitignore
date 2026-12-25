@@ -27,6 +27,7 @@ personas/*.md
 !personas/example.md
 filters/*.txt
 !filters/example.txt
+.pi/
 
 # caches
 .eslintcache
