@@ -13,6 +13,7 @@
     "typescript": "^7"
   },
   "dependencies": {
-    "@tencent-connect/qqbot-nodejs": "^1.1.0"
+    "@tencent-connect/qqbot-nodejs": "^1.1.0",
+    "dingtalk-stream": "^2.1.6-beta.1"
   }
 }

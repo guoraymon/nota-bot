@@ -1,0 +1,91 @@
+import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from "dingtalk-stream";
+import type { PiBridge } from "./pi-bridge";
+
+export interface DingTalkBotOptions {
+  clientId: string;
+  clientSecret: string;
+  pi: PiBridge;
+}
+
+interface DingTalkRobotMessage {
+  conversationType?: string;
+  msgtype?: string;
+  senderId?: string;
+  senderStaffId?: string;
+  senderNick?: string;
+  sessionWebhook?: string;
+  text?: {
+    content?: string;
+  };
+}
+
+async function replyViaWebhook(sessionWebhook: string, content: string): Promise<void> {
+  const res = await fetch(sessionWebhook, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      msgtype: "text",
+      text: { content },
+    }),
+  });
+
+  if (!res.ok) {
+    const body = await res.text();
+    throw new Error(`DingTalk webhook failed (${res.status}): ${body}`);
+  }
+}
+
+export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ stop: () => void }> {
+  const client = new DWClient({
+    clientId: options.clientId,
+    clientSecret: options.clientSecret,
+  });
+
+  client.registerCallbackListener(TOPIC_ROBOT, async (res: DWClientDownStream) => {
+    // Ack immediately so DingTalk does not retry while pi is processing.
+    client.socketCallBackResponse(res.headers.messageId, {});
+
+    let data: DingTalkRobotMessage;
+    try {
+      data = JSON.parse(res.data) as DingTalkRobotMessage;
+    } catch (err) {
+      console.error("[DingTalk] failed to parse event data:", err);
+      return;
+    }
+
+    // Only handle 1:1 private text messages ("1" = single chat, "2" = group chat).
+    if (data.conversationType !== "1" || data.msgtype !== "text") {
+      return;
+    }
+
+    const content = data.text?.content?.trim();
+    const webhook = data.sessionWebhook;
+    const userId = data.senderStaffId ?? data.senderId;
+
+    if (!content || !webhook || !userId) {
+      return;
+    }
+
+    const sessionId = `dingtalk-c2c-${userId}`;
+    console.log(`[DingTalk C2C] ${data.senderNick ?? userId}: ${content}`);
+
+    try {
+      const reply = await options.pi.ask(sessionId, content);
+      await replyViaWebhook(webhook, reply);
+    } catch (err) {
+      console.error(`[DingTalk C2C] pi bridge error for ${userId}:`, err);
+      try {
+        await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。");
+      } catch (replyErr) {
+        console.error("[DingTalk C2C] failed to send error reply:", replyErr);
+      }
+    }
+  });
+
+  await client.connect();
+  console.log("DingTalk Bot started (Stream C2C -> pi CLI bridge).");
+
+  return {
+    stop: () => client.disconnect(),
+  };
+}
