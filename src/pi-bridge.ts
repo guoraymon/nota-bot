@@ -1,3 +1,5 @@
+import type { SafetyGuard } from "./safety";
+
 export interface PiBridgeOptions {
   bin?: string;
   cwd?: string;
@@ -7,6 +9,7 @@ export interface PiBridgeOptions {
   noTools?: boolean;
   tools?: string[];
   timeoutMs?: number;
+  safety?: SafetyGuard;
 }
 
 export interface PiAskOptions {
@@ -22,6 +25,7 @@ export class PiBridge {
   private readonly noTools: boolean;
   private readonly tools?: string[];
   private readonly timeoutMs: number;
+  private readonly safety?: SafetyGuard;
   private readonly queues = new Map<string, Promise<unknown>>();
 
   constructor(options: PiBridgeOptions = {}) {
@@ -33,6 +37,7 @@ export class PiBridge {
     this.noTools = options.noTools ?? true;
     this.tools = options.tools;
     this.timeoutMs = options.timeoutMs ?? 120_000;
+    this.safety = options.safety;
   }
 
   /**
@@ -40,6 +45,12 @@ export class PiBridge {
    * Requests for the same sessionId are serialized to avoid session file races.
    */
   ask(sessionId: string, prompt: string, options: PiAskOptions = {}): Promise<string> {
+    const inbound = this.safety?.checkInbound(prompt);
+    if (inbound && !inbound.allowed) {
+      console.warn(`[Safety] blocked inbound for ${sessionId}: ${inbound.reason}`);
+      return Promise.resolve(inbound.replyText ?? "这个话题不太方便聊。");
+    }
+
     const prev = this.queues.get(sessionId) ?? Promise.resolve();
     const task = prev
       .catch(() => undefined)
@@ -66,6 +77,10 @@ export class PiBridge {
     const promptFile = options.systemPromptFile ?? this.systemPromptFile;
     if (promptFile) {
       args.push("--append-system-prompt", promptFile);
+    }
+    const guardrail = this.safety?.guardrailPrompt;
+    if (guardrail) {
+      args.push("--append-system-prompt", guardrail);
     }
     if (this.tools && this.tools.length > 0) {
       args.push("--tools", this.tools.join(","));
@@ -103,8 +118,13 @@ export class PiBridge {
         throw new Error(`pi CLI failed (${exitCode}): ${detail}`);
       }
 
-      const reply = stdout.trim();
-      return reply || "(空回复)";
+      const reply = stdout.trim() || "(空回复)";
+      const outbound = this.safety?.checkOutbound(reply);
+      if (outbound && !outbound.allowed) {
+        console.warn(`[Safety] blocked outbound for ${sessionId}: ${outbound.reason}`);
+        return outbound.replyText ?? "这个话题不太方便聊。";
+      }
+      return reply;
     } finally {
       clearTimeout(timer);
     }

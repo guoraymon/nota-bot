@@ -3,6 +3,7 @@ import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
 import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
+import { SafetyGuard } from "./src/safety";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
@@ -17,6 +18,11 @@ if (defaultPersona) {
   console.log(`Loaded default persona "${defaultPersona.name}" (${defaultPersona.filePath})`);
 }
 
+const safety = await SafetyGuard.create(config.safety);
+if (safety.enabled) {
+  console.log(`Safety guard enabled (guardrail=${safety.guardrailEnabled})`);
+}
+
 const pi = new PiBridge({
   bin: config.pi?.bin || process.env.PI_BIN,
   cwd: config.pi?.cwd || process.env.PI_CWD,
@@ -26,6 +32,7 @@ const pi = new PiBridge({
   noTools: config.pi?.noTools ?? true,
   tools: config.pi?.tools,
   timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
+  safety,
 });
 
 const stoppers: Array<() => void | Promise<void>> = [];

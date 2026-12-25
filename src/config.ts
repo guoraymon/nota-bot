@@ -1,4 +1,5 @@
 import type { PiBridgeOptions } from "./pi-bridge";
+import type { SafetyConfig } from "./safety";
 
 export type ChannelType = "qq" | "dingtalk";
 
@@ -14,7 +15,8 @@ export interface ChannelConfig {
 export interface AppConfig {
   persona?: string;
   channels: ChannelConfig[];
-  pi?: PiBridgeOptions;
+  pi?: Omit<PiBridgeOptions, "safety">;
+  safety?: SafetyConfig;
 }
 
 export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./config.json"): Promise<AppConfig> {
@@ -49,5 +51,6 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
     persona: raw.persona,
     channels,
     pi: raw.pi,
+    safety: raw.safety,
   };
 }

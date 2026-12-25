@@ -21,5 +21,12 @@
     "cwd": ".",
     "noTools": true,
     "timeoutMs": 120000
+  },
+  "safety": {
+    "enabled": true,
+    "guardrail": true,
+    "blockPromptInjection": true,
+    "wordFiles": [],
+    "replyText": "这个话题不太方便聊，我们换个话题吧。"
   }
 }

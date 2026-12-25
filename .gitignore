@@ -21,10 +21,12 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 .env.test.local
 .env.production.local
 .env.local
-# local config & personas
+# local config, personas & filter wordlists
 config.json
 personas/*.md
 !personas/example.md
+filters/*.txt
+!filters/example.txt
 
 # caches
 .eslintcache
