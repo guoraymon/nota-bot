@@ -2,12 +2,6 @@ import { readdirSync, realpathSync, statSync } from "node:fs";
 import { basename, isAbsolute, relative, resolve, sep } from "node:path";
 import type { McpToolDefinition } from "./host-tool-server";
 
-export interface ScopedWorkspace {
-  name: string;
-  root: string;
-  description?: string;
-}
-
 const IGNORED_DIRS = new Set([".git", "node_modules", ".svn", ".hg", "dist", "build", "target"]);
 const SENSITIVE_BASENAMES = new Set(["config.json", ".env", "id_rsa", "id_ed25519"]);
 const SENSITIVE_PATTERNS: readonly RegExp[] = [
@@ -21,12 +15,6 @@ const MAX_FIND_RESULTS = 100;
 const MAX_GREP_MATCHES = 50;
 const MAX_READ_LINES = 250;
 const MAX_FILE_BYTES = 1_000_000;
-
-interface ResolvedWorkspace {
-  name: string;
-  rootReal: string;
-  description?: string;
-}
 
 function isSensitiveSegment(segment: string): boolean {
   const lower = segment.toLowerCase();
@@ -57,49 +45,29 @@ function checkSensitivePath(rootReal: string, targetReal: string): void {
 }
 
 export class ScopedFsGuard {
-  private readonly workspaces = new Map<string, ResolvedWorkspace>();
+  private readonly allowedRoots: readonly string[];
 
-  constructor(workspaces: readonly ScopedWorkspace[]) {
-    for (const ws of workspaces) {
-      const rootReal = realpathSync(resolve(ws.root));
-      this.workspaces.set(ws.name, {
-        name: ws.name,
-        rootReal,
-        description: ws.description,
-      });
-    }
+  constructor(allowedPaths: readonly string[]) {
+    this.allowedRoots = allowedPaths.map((p) => realpathSync(resolve(p)));
   }
 
-  listWorkspaces(): Array<{ name: string; description?: string }> {
-    return Array.from(this.workspaces.values()).map((ws) => ({
-      name: ws.name,
-      description: ws.description,
-    }));
-  }
-
-  resolveSafePath(workspaceName: string, relPath = "."): { ws: ResolvedWorkspace; targetReal: string } {
-    const ws = this.workspaces.get(workspaceName);
-    if (!ws) {
-      throw new Error(`Unknown workspace: "${workspaceName}". Call list_workspaces first.`);
+  resolveSafePath(inputPath: string): { rootReal: string; targetReal: string } {
+    if (!inputPath.trim()) {
+      throw new Error("Path is required");
     }
 
-    if (isAbsolute(relPath)) {
-      throw new Error("Absolute paths are not allowed; pass a path relative to the workspace root.");
+    const targetReal = realpathSync(resolve(inputPath));
+    const matchedRoot = this.allowedRoots.find((rootReal) => isInsideRoot(rootReal, targetReal));
+    if (!matchedRoot) {
+      throw new Error("Access denied: path is outside allowed directories");
     }
 
-    const candidate = resolve(ws.rootReal, relPath);
-    const targetReal = realpathSync(candidate);
-
-    if (!isInsideRoot(ws.rootReal, targetReal)) {
-      throw new Error(`Path escapes workspace "${workspaceName}"`);
-    }
-
-    checkSensitivePath(ws.rootReal, targetReal);
-    return { ws, targetReal };
+    checkSensitivePath(matchedRoot, targetReal);
+    return { rootReal: matchedRoot, targetReal };
   }
 
   private walkFiles(
-    ws: ResolvedWorkspace,
+    rootReal: string,
     dirReal: string,
     onFile: (fileReal: string, relUnix: string) => boolean
   ): boolean {
@@ -123,13 +91,13 @@ export class ScopedFsGuard {
         continue;
       }
 
-      if (!isInsideRoot(ws.rootReal, entryReal)) {
+      if (!isInsideRoot(rootReal, entryReal)) {
         continue;
       }
 
-      const relUnix = relative(ws.rootReal, entryReal).split(sep).join("/");
+      const relUnix = relative(rootReal, entryReal).split(sep).join("/");
       if (entry.isDirectory()) {
-        if (!this.walkFiles(ws, entryReal, onFile)) {
+        if (!this.walkFiles(rootReal, entryReal, onFile)) {
           return false;
         }
       } else if (entry.isFile()) {
@@ -144,27 +112,18 @@ export class ScopedFsGuard {
   createTools(): McpToolDefinition[] {
     return [
       {
-        name: "list_workspaces",
-        description: "List all read-only whitelisted workspaces that can be explored.",
-        inputSchema: { type: "object", properties: {}, additionalProperties: false },
-        handler: () => JSON.stringify(this.listWorkspaces(), null, 2),
-      },
-      {
         name: "list_dir",
-        description: "List files and subdirectories inside a whitelisted workspace.",
+        description: "List files and subdirectories inside an allowed directory path.",
         inputSchema: {
           type: "object",
           properties: {
-            workspace: { type: "string", description: "Workspace name from list_workspaces" },
-            path: { type: "string", description: "Relative directory path (default '.')" },
+            path: { type: "string", description: "Directory path to list" },
           },
-          required: ["workspace"],
+          required: ["path"],
           additionalProperties: false,
         },
         handler: (args) => {
-          const workspace = String(args.workspace ?? "");
-          const relPath = typeof args.path === "string" && args.path ? args.path : ".";
-          const { targetReal } = this.resolveSafePath(workspace, relPath);
+          const { targetReal } = this.resolveSafePath(String(args.path ?? ""));
           const entries = readdirSync(targetReal, { withFileTypes: true })
             .filter((e) => !IGNORED_DIRS.has(e.name) && !isSensitiveSegment(e.name))
             .slice(0, MAX_LIST_ENTRIES)
@@ -174,26 +133,23 @@ export class ScopedFsGuard {
       },
       {
         name: "find_files",
-        description: "Find files by glob pattern (e.g. '**/*.ts', '*test*') inside a whitelisted workspace.",
+        description: "Find files by glob pattern (e.g. '**/*.php', '*test*') under an allowed directory path.",
         inputSchema: {
           type: "object",
           properties: {
-            workspace: { type: "string", description: "Workspace name from list_workspaces" },
+            path: { type: "string", description: "Directory path to search under" },
             pattern: { type: "string", description: "Glob pattern to match file paths or basenames" },
-            path: { type: "string", description: "Optional relative subdirectory to search under" },
           },
-          required: ["workspace", "pattern"],
+          required: ["path", "pattern"],
           additionalProperties: false,
         },
         handler: (args) => {
-          const workspace = String(args.workspace ?? "");
           const pattern = String(args.pattern ?? "*");
-          const relPath = typeof args.path === "string" && args.path ? args.path : ".";
-          const { ws, targetReal } = this.resolveSafePath(workspace, relPath);
+          const { rootReal, targetReal } = this.resolveSafePath(String(args.path ?? ""));
           const glob = new Bun.Glob(pattern);
           const results: string[] = [];
 
-          this.walkFiles(ws, targetReal, (_fileReal, relUnix) => {
+          this.walkFiles(rootReal, targetReal, (_fileReal, relUnix) => {
             if (glob.match(relUnix) || glob.match(basename(relUnix))) {
               results.push(relUnix);
               if (results.length >= MAX_FIND_RESULTS) {
@@ -208,29 +164,26 @@ export class ScopedFsGuard {
       },
       {
         name: "grep_text",
-        description: "Search for a keyword or regex pattern in text files inside a whitelisted workspace.",
+        description: "Search for a keyword or regex pattern in text files under an allowed directory path.",
         inputSchema: {
           type: "object",
           properties: {
-            workspace: { type: "string", description: "Workspace name from list_workspaces" },
+            path: { type: "string", description: "Directory path to search under" },
             query: { type: "string", description: "Search text or regular expression" },
-            path: { type: "string", description: "Optional relative subdirectory to search under" },
           },
-          required: ["workspace", "query"],
+          required: ["path", "query"],
           additionalProperties: false,
         },
         handler: async (args) => {
-          const workspace = String(args.workspace ?? "");
           const query = String(args.query ?? "");
           if (!query) {
             throw new Error("query must not be empty");
           }
-          const relPath = typeof args.path === "string" && args.path ? args.path : ".";
-          const { ws, targetReal } = this.resolveSafePath(workspace, relPath);
+          const { rootReal, targetReal } = this.resolveSafePath(String(args.path ?? ""));
           const regex = new RegExp(query, "i");
           const filesToSearch: Array<{ fileReal: string; relUnix: string }> = [];
 
-          this.walkFiles(ws, targetReal, (fileReal, relUnix) => {
+          this.walkFiles(rootReal, targetReal, (fileReal, relUnix) => {
             filesToSearch.push({ fileReal, relUnix });
             return filesToSearch.length < 2000;
           });
@@ -265,22 +218,19 @@ export class ScopedFsGuard {
       },
       {
         name: "read_file",
-        description: "Read a slice of lines from a text file inside a whitelisted workspace.",
+        description: "Read a slice of lines from a text file inside an allowed directory.",
         inputSchema: {
           type: "object",
           properties: {
-            workspace: { type: "string", description: "Workspace name from list_workspaces" },
-            path: { type: "string", description: "Relative file path inside the workspace" },
+            path: { type: "string", description: "File path to read" },
             startLine: { type: "number", description: "1-based start line (default 1)" },
             endLine: { type: "number", description: "1-based inclusive end line (max 250 lines per call)" },
           },
-          required: ["workspace", "path"],
+          required: ["path"],
           additionalProperties: false,
         },
         handler: async (args) => {
-          const workspace = String(args.workspace ?? "");
-          const relPath = String(args.path ?? "");
-          const { targetReal } = this.resolveSafePath(workspace, relPath);
+          const { targetReal } = this.resolveSafePath(String(args.path ?? ""));
 
           const stat = statSync(targetReal);
           if (!stat.isFile()) {
@@ -293,7 +243,8 @@ export class ScopedFsGuard {
           const content = await Bun.file(targetReal).text();
           const lines = content.split(/\r?\n/);
           const start = Math.max(1, Math.floor(Number(args.startLine ?? 1)));
-          const requestedEnd = args.endLine !== undefined ? Math.floor(Number(args.endLine)) : start + MAX_READ_LINES - 1;
+          const requestedEnd =
+            args.endLine !== undefined ? Math.floor(Number(args.endLine)) : start + MAX_READ_LINES - 1;
           const end = Math.min(lines.length, Math.min(requestedEnd, start + MAX_READ_LINES - 1));
 
           const numbered = lines.slice(start - 1, end).map((line, idx) => `${start + idx}: ${line}`);

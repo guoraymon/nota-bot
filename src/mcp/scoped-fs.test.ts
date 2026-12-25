@@ -6,7 +6,7 @@ import { HostToolServer } from "./host-tool-server";
 import { ScopedFsGuard } from "./scoped-fs";
 
 let tempBase: string;
-let wsRoot: string;
+let allowedRoot: string;
 let outsideFile: string;
 let server: HostToolServer;
 let endpoint: { url: string; token: string };
@@ -25,18 +25,16 @@ async function callRpc(method: string, params?: Record<string, unknown>, token =
 
 beforeAll(() => {
   tempBase = mkdtempSync(join(tmpdir(), "nota-bot-mcp-"));
-  wsRoot = join(tempBase, "demo-project");
+  allowedRoot = join(tempBase, "demo-project");
   outsideFile = join(tempBase, "secret-outside.txt");
 
-  mkdirSync(join(wsRoot, "server", "test"), { recursive: true });
+  mkdirSync(join(allowedRoot, "server", "test"), { recursive: true });
   writeFileSync(outsideFile, "TOP_SECRET_OUTSIDE");
-  writeFileSync(join(wsRoot, ".env"), "API_KEY=12345");
-  writeFileSync(join(wsRoot, "config.json"), '{"secret":"abc"}');
-  writeFileSync(join(wsRoot, "server", "test", "hello.ts"), "export const greet = () => 'hello laoye';\n");
+  writeFileSync(join(allowedRoot, ".env"), "API_KEY=12345");
+  writeFileSync(join(allowedRoot, "config.json"), '{"secret":"abc"}');
+  writeFileSync(join(allowedRoot, "server", "test", "hello.ts"), "export const greet = () => 'hello world';\n");
 
-  const guard = new ScopedFsGuard([
-    { name: "demo", root: wsRoot, description: "Demo workspace" },
-  ]);
+  const guard = new ScopedFsGuard([allowedRoot]);
   server = new HostToolServer(guard.createTools());
   endpoint = server.start();
 });
@@ -52,50 +50,50 @@ describe("HostToolServer + ScopedFsGuard", () => {
     expect(res.status).toBe(401);
   });
 
-  test("lists read-only tools", async () => {
+  test("lists only read-only fs tools without exposing allowed roots", async () => {
     const res = await callRpc("tools/list");
     expect(res.status).toBe(200);
     const names = res.body.result.tools.map((t: any) => t.name);
-    expect(names).toEqual(["list_workspaces", "list_dir", "find_files", "grep_text", "read_file"]);
+    expect(names).toEqual(["list_dir", "find_files", "grep_text", "read_file"]);
   });
 
-  test("reads and searches files inside whitelisted workspace", async () => {
+  test("reads and searches files inside allowed root", async () => {
     const readRes = await callRpc("tools/call", {
       name: "read_file",
-      arguments: { workspace: "demo", path: "server/test/hello.ts" },
+      arguments: { path: join(allowedRoot, "server", "test", "hello.ts") },
     });
     expect(readRes.body.result.isError).toBeUndefined();
-    expect(readRes.body.result.content[0].text).toContain("hello laoye");
+    expect(readRes.body.result.content[0].text).toContain("hello world");
 
     const grepRes = await callRpc("tools/call", {
       name: "grep_text",
-      arguments: { workspace: "demo", query: "laoye" },
+      arguments: { path: allowedRoot, query: "hello world" },
     });
     expect(grepRes.body.result.content[0].text).toContain("server/test/hello.ts:1:");
   });
 
-  test("blocks path traversal, absolute paths, and sensitive files", async () => {
+  test("blocks path traversal, outside paths, and sensitive files", async () => {
     const traversal = await callRpc("tools/call", {
       name: "read_file",
-      arguments: { workspace: "demo", path: "../secret-outside.txt" },
+      arguments: { path: join(allowedRoot, "..", "secret-outside.txt") },
     });
     expect(traversal.body.result.isError).toBe(true);
 
-    const absolute = await callRpc("tools/call", {
+    const outside = await callRpc("tools/call", {
       name: "read_file",
-      arguments: { workspace: "demo", path: outsideFile },
+      arguments: { path: outsideFile },
     });
-    expect(absolute.body.result.isError).toBe(true);
+    expect(outside.body.result.isError).toBe(true);
 
     const envFile = await callRpc("tools/call", {
       name: "read_file",
-      arguments: { workspace: "demo", path: ".env" },
+      arguments: { path: join(allowedRoot, ".env") },
     });
     expect(envFile.body.result.isError).toBe(true);
 
     const cfgFile = await callRpc("tools/call", {
       name: "read_file",
-      arguments: { workspace: "demo", path: "config.json" },
+      arguments: { path: join(allowedRoot, "config.json") },
     });
     expect(cfgFile.body.result.isError).toBe(true);
   });

@@ -1,4 +1,3 @@
-import type { ScopedWorkspace } from "./mcp/scoped-fs";
 import type { PiBridgeOptions } from "./pi-bridge";
 import type { SafetyConfig } from "./safety";
 
@@ -19,7 +18,7 @@ export interface AppConfig {
   channels: ChannelConfig[];
   pi?: Omit<PiBridgeOptions, "safety" | "mcpServer" | "workspacePrompt" | "contextFiles">;
   safety?: SafetyConfig;
-  workspaces?: ScopedWorkspace[];
+  allowedPaths?: string[];
 }
 
 export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./config.json"): Promise<AppConfig> {
@@ -56,6 +55,6 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
     channels,
     pi: raw.pi,
     safety: raw.safety,
-    workspaces: raw.workspaces,
+    allowedPaths: raw.allowedPaths,
   };
 }

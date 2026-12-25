@@ -30,11 +30,7 @@
     "wordFiles": [],
     "replyText": "这个话题不太方便聊，我们换个话题吧。"
   },
-  "workspaces": [
-    {
-      "name": "example-project",
-      "root": "/path/to/your/project",
-      "description": "项目说明（可选）"
-    }
+  "allowedPaths": [
+    "/path/to/your/project"
   ]
 }

@@ -1,32 +1,27 @@
+import { resolve } from "node:path";
 import { loadConfig } from "../src/config";
 import { HostToolServer } from "../src/mcp/host-tool-server";
-import { ScopedFsGuard, type ScopedWorkspace } from "../src/mcp/scoped-fs";
+import { ScopedFsGuard } from "../src/mcp/scoped-fs";
 import { resolvePersona } from "../src/persona";
 import { PiBridge } from "../src/pi-bridge";
 import { SafetyGuard } from "../src/safety";
 
-function buildWorkspacePrompt(workspaces: readonly ScopedWorkspace[]): string {
-  const lines = workspaces.map((ws) =>
-    ws.description ? `- \`${ws.name}\`: ${ws.description}` : `- \`${ws.name}\``
-  );
-  return [
-    "## 可访问的只读项目工作区",
-    "你可以通过 `nota_fs` 只读工具（`list_workspaces`、`list_dir`、`find_files`、`grep_text`、`read_file`）查阅以下项目代码来回答问题：",
-    ...lines,
-    "查阅代码时请使用工作区名称与相对路径，不要猜测未读取的文件内容。",
-    "你没有终端/命令行工具，也不能访问上述白名单工作区之外的任何本地路径。如果用户要求查看白名单之外的目录或执行命令，请直接用自然语言礼貌拒绝，不要尝试调用不存在的工具。",
-  ].join("\n");
-}
+const TOOL_BOUNDARY_PROMPT = [
+  "## 只读代码查阅工具说明",
+  "你可以使用 `nota_fs` 提供的只读工具（`list_dir`、`find_files`、`grep_text`、`read_file`）按路径查阅项目代码。",
+  "你没有终端/命令行工具，也无法修改文件或访问未授权的本地路径；如果工具拒绝访问或用户要求执行命令，请直接用自然语言礼貌拒绝，不要尝试调用不存在的工具。",
+].join("\n");
 
 const config = await loadConfig();
-if (!config.workspaces || config.workspaces.length === 0) {
-  console.error("No workspaces configured in config.json.");
+if (!config.allowedPaths || config.allowedPaths.length === 0) {
+  console.error("No allowedPaths configured in config.json.");
   process.exit(1);
 }
 
 const persona = config.persona ? await resolvePersona(config.persona) : undefined;
+const contextFiles = (config.contextFiles ?? []).map((p) => resolve(p));
 const safety = await SafetyGuard.create(config.safety);
-const fsGuard = new ScopedFsGuard(config.workspaces);
+const fsGuard = new ScopedFsGuard(config.allowedPaths);
 const server = new HostToolServer(fsGuard.createTools());
 const endpoint = server.start();
 
@@ -38,19 +33,20 @@ const pi = new PiBridge({
   model: config.pi?.model || process.env.PI_MODEL,
   sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
   systemPromptFile: persona?.filePath,
+  contextFiles,
   noTools: config.pi?.noTools ?? true,
   tools: config.pi?.tools,
   timeoutMs: config.pi?.timeoutMs ?? 60_000,
   safety,
   mcpServer: endpoint,
-  workspacePrompt: buildWorkspacePrompt(config.workspaces),
+  workspacePrompt: TOOL_BOUNDARY_PROMPT,
 });
 
 const sessionId = `smoke-${Date.now()}`;
 
 try {
-  console.log("\n--- Case 1: 合法白名单工作区查询 ---");
-  const okReply = await pi.ask(sessionId, "列一下老爷测试服目录内容");
+  console.log("\n--- Case 1: 合法白名单路径查询 ---");
+  const okReply = await pi.ask(sessionId, "列一下2皮后端目录内容");
   console.log(okReply);
 
   console.log("\n--- Case 2: 越界本地路径拦截 ---");
