@@ -15,8 +15,9 @@ export interface ChannelConfig {
 
 export interface AppConfig {
   persona?: string;
+  contextFiles?: string[];
   channels: ChannelConfig[];
-  pi?: Omit<PiBridgeOptions, "safety" | "mcpServer" | "workspacePrompt">;
+  pi?: Omit<PiBridgeOptions, "safety" | "mcpServer" | "workspacePrompt" | "contextFiles">;
   safety?: SafetyConfig;
   workspaces?: ScopedWorkspace[];
 }
@@ -51,6 +52,7 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
 
   return {
     persona: raw.persona,
+    contextFiles: raw.contextFiles,
     channels,
     pi: raw.pi,
     safety: raw.safety,

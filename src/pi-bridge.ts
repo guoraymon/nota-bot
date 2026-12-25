@@ -14,6 +14,7 @@ export interface PiBridgeOptions {
   model?: string;
   sessionDir?: string;
   systemPromptFile?: string;
+  contextFiles?: string[];
   noTools?: boolean;
   tools?: string[];
   timeoutMs?: number;
@@ -34,6 +35,7 @@ export class PiBridge {
   private readonly model?: string;
   private readonly sessionDir?: string;
   private readonly systemPromptFile?: string;
+  private readonly contextFiles: readonly string[];
   private readonly noTools: boolean;
   private readonly tools?: string[];
   private readonly timeoutMs: number;
@@ -50,6 +52,7 @@ export class PiBridge {
     this.model = options.model;
     this.sessionDir = options.sessionDir;
     this.systemPromptFile = options.systemPromptFile;
+    this.contextFiles = options.contextFiles ?? [];
     this.noTools = options.noTools ?? true;
     this.tools = options.tools;
     this.timeoutMs = options.timeoutMs ?? 120_000;
@@ -173,6 +176,9 @@ export class PiBridge {
     const promptFile = options.systemPromptFile ?? this.systemPromptFile;
     if (promptFile) {
       args.push("--append-system-prompt", promptFile);
+    }
+    for (const ctxFile of this.contextFiles) {
+      args.push("--append-system-prompt", ctxFile);
     }
     if (this.workspacePromptFile) {
       args.push("--append-system-prompt", this.workspacePromptFile);

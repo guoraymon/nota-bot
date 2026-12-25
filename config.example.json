@@ -1,5 +1,6 @@
 {
   "persona": "example",
+  "contextFiles": ["contexts/example.md"],
   "channels": [
     {
       "type": "qq",

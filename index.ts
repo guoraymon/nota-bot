@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
@@ -18,6 +19,18 @@ if (enabledChannels.length === 0) {
 const defaultPersona = config.persona ? await resolvePersona(config.persona) : undefined;
 if (defaultPersona) {
   console.log(`Loaded default persona "${defaultPersona.name}" (${defaultPersona.filePath})`);
+}
+
+const contextFiles: string[] = [];
+for (const filePath of config.contextFiles ?? []) {
+  const absPath = resolve(filePath);
+  if (!(await Bun.file(absPath).exists())) {
+    throw new Error(`Context file not found: ${absPath}`);
+  }
+  contextFiles.push(absPath);
+}
+if (contextFiles.length > 0) {
+  console.log(`Loaded ${contextFiles.length} context file(s): ${contextFiles.join(", ")}`);
 }
 
 const safety = await SafetyGuard.create(config.safety);
@@ -59,6 +72,7 @@ const pi = new PiBridge({
   model: config.pi?.model || process.env.PI_MODEL,
   sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
   systemPromptFile: defaultPersona?.filePath,
+  contextFiles,
   noTools: config.pi?.noTools ?? true,
   tools: config.pi?.tools,
   timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
