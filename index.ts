@@ -1,6 +1,7 @@
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
+import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 
 const config = await loadConfig();
@@ -11,17 +12,27 @@ if (enabledChannels.length === 0) {
   process.exit(1);
 }
 
+const defaultPersona = config.persona ? await resolvePersona(config.persona) : undefined;
+if (defaultPersona) {
+  console.log(`Loaded default persona "${defaultPersona.name}" (${defaultPersona.filePath})`);
+}
+
 const pi = new PiBridge({
   bin: config.pi?.bin || process.env.PI_BIN,
   cwd: config.pi?.cwd || process.env.PI_CWD,
   model: config.pi?.model || process.env.PI_MODEL,
   sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
+  systemPromptFile: defaultPersona?.filePath,
   timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
 });
 
 const stoppers: Array<() => void | Promise<void>> = [];
 
-async function startQQChannel(channel: ChannelConfig, label: string): Promise<() => void | Promise<void>> {
+async function startQQChannel(
+  channel: ChannelConfig,
+  label: string,
+  systemPromptFile?: string
+): Promise<() => void | Promise<void>> {
   const bot = new QQBot({
     appId: channel.id,
     appSecret: channel.secret,
@@ -42,7 +53,7 @@ async function startQQChannel(channel: ChannelConfig, label: string): Promise<()
     console.log(`[${label}] ${msg.author.id}: ${content}`);
 
     try {
-      const reply = await pi.ask(sessionId, content);
+      const reply = await pi.ask(sessionId, content, { systemPromptFile });
       await bot.sendText(msg.replyTarget, reply);
     } catch (err) {
       console.error(`[${label}] pi bridge error for ${msg.author.id}:`, err);
@@ -57,13 +68,21 @@ async function startQQChannel(channel: ChannelConfig, label: string): Promise<()
 
 for (const [idx, channel] of enabledChannels.entries()) {
   const label = channel.name ?? `${channel.type}#${idx + 1}`;
+  const channelPersona = channel.persona ? await resolvePersona(channel.persona) : undefined;
+  const systemPromptFile = channelPersona?.filePath ?? defaultPersona?.filePath;
+
+  if (channelPersona) {
+    console.log(`[${label}] Loaded persona "${channelPersona.name}" (${channelPersona.filePath})`);
+  }
+
   if (channel.type === "qq") {
-    stoppers.push(await startQQChannel(channel, label));
+    stoppers.push(await startQQChannel(channel, label, systemPromptFile));
   } else if (channel.type === "dingtalk") {
     const dingtalk = await startDingTalkBot({
       clientId: channel.id,
       clientSecret: channel.secret,
       pi,
+      systemPromptFile,
     });
     stoppers.push(() => dingtalk.stop());
   }

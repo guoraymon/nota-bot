@@ -1,4 +1,5 @@
 {
+  "persona": "example",
   "channels": [
     {
       "type": "qq",
@@ -12,7 +13,8 @@
       "name": "dingtalk-main",
       "id": "your_dingtalk_client_id",
       "secret": "your_dingtalk_client_secret",
-      "enabled": false
+      "enabled": false,
+      "persona": "example"
     }
   ],
   "pi": {

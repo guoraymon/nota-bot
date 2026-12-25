@@ -8,9 +8,11 @@ export interface ChannelConfig {
   secret: string;
   enabled: boolean;
   name?: string;
+  persona?: string;
 }
 
 export interface AppConfig {
+  persona?: string;
   channels: ChannelConfig[];
   pi?: PiBridgeOptions;
 }
@@ -39,10 +41,12 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
       secret: item.secret,
       enabled: Boolean(item.enabled),
       name: item.name,
+      persona: item.persona,
     };
   });
 
   return {
+    persona: raw.persona,
     channels,
     pi: raw.pi,
   };

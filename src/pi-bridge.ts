@@ -3,7 +3,12 @@ export interface PiBridgeOptions {
   cwd?: string;
   model?: string;
   sessionDir?: string;
+  systemPromptFile?: string;
   timeoutMs?: number;
+}
+
+export interface PiAskOptions {
+  systemPromptFile?: string;
 }
 
 export class PiBridge {
@@ -11,6 +16,7 @@ export class PiBridge {
   private readonly cwd: string;
   private readonly model?: string;
   private readonly sessionDir?: string;
+  private readonly systemPromptFile?: string;
   private readonly timeoutMs: number;
   private readonly queues = new Map<string, Promise<unknown>>();
 
@@ -19,6 +25,7 @@ export class PiBridge {
     this.cwd = options.cwd ?? process.cwd();
     this.model = options.model;
     this.sessionDir = options.sessionDir;
+    this.systemPromptFile = options.systemPromptFile;
     this.timeoutMs = options.timeoutMs ?? 120_000;
   }
 
@@ -26,11 +33,11 @@ export class PiBridge {
    * Send a prompt to `pi -p` bound to a per-user session ID.
    * Requests for the same sessionId are serialized to avoid session file races.
    */
-  ask(sessionId: string, prompt: string): Promise<string> {
+  ask(sessionId: string, prompt: string, options: PiAskOptions = {}): Promise<string> {
     const prev = this.queues.get(sessionId) ?? Promise.resolve();
     const task = prev
       .catch(() => undefined)
-      .then(() => this.run(sessionId, prompt));
+      .then(() => this.run(sessionId, prompt, options));
 
     this.queues.set(sessionId, task);
     task.finally(() => {
@@ -42,13 +49,17 @@ export class PiBridge {
     return task;
   }
 
-  private async run(sessionId: string, prompt: string): Promise<string> {
+  private async run(sessionId: string, prompt: string, options: PiAskOptions): Promise<string> {
     const args = ["-p", "--session-id", sessionId];
     if (this.model) {
       args.push("--model", this.model);
     }
     if (this.sessionDir) {
       args.push("--session-dir", this.sessionDir);
+    }
+    const promptFile = options.systemPromptFile ?? this.systemPromptFile;
+    if (promptFile) {
+      args.push("--append-system-prompt", promptFile);
     }
     args.push("--", prompt);
 

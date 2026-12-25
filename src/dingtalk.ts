@@ -5,6 +5,7 @@ export interface DingTalkBotOptions {
   clientId: string;
   clientSecret: string;
   pi: PiBridge;
+  systemPromptFile?: string;
 }
 
 interface DingTalkRobotMessage {
@@ -70,7 +71,9 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     console.log(`[DingTalk C2C] ${data.senderNick ?? userId}: ${content}`);
 
     try {
-      const reply = await options.pi.ask(sessionId, content);
+      const reply = await options.pi.ask(sessionId, content, {
+        systemPromptFile: options.systemPromptFile,
+      });
       await replyViaWebhook(webhook, reply);
     } catch (err) {
       console.error(`[DingTalk C2C] pi bridge error for ${userId}:`, err);
