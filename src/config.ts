@@ -1,0 +1,49 @@
+import type { PiBridgeOptions } from "./pi-bridge";
+
+export type ChannelType = "qq" | "dingtalk";
+
+export interface ChannelConfig {
+  type: ChannelType;
+  id: string;
+  secret: string;
+  enabled: boolean;
+  name?: string;
+}
+
+export interface AppConfig {
+  channels: ChannelConfig[];
+  pi?: PiBridgeOptions;
+}
+
+export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./config.json"): Promise<AppConfig> {
+  const file = Bun.file(configPath);
+  if (!(await file.exists())) {
+    throw new Error(`Config file not found: ${configPath} (copy config.example.json to config.json)`);
+  }
+
+  const raw = (await file.json()) as Partial<AppConfig>;
+  if (!Array.isArray(raw.channels)) {
+    throw new Error(`Invalid config in ${configPath}: "channels" must be an array`);
+  }
+
+  const channels: ChannelConfig[] = raw.channels.map((item, idx) => {
+    if (item.type !== "qq" && item.type !== "dingtalk") {
+      throw new Error(`Invalid channels[${idx}].type: expected "qq" or "dingtalk"`);
+    }
+    if (!item.id || !item.secret) {
+      throw new Error(`Invalid channels[${idx}]: "id" and "secret" are required`);
+    }
+    return {
+      type: item.type,
+      id: item.id,
+      secret: item.secret,
+      enabled: Boolean(item.enabled),
+      name: item.name,
+    };
+  });
+
+  return {
+    channels,
+    pi: raw.pi,
+  };
+}

@@ -1,0 +1,22 @@
+{
+  "channels": [
+    {
+      "type": "qq",
+      "name": "qq-main",
+      "id": "your_qq_app_id",
+      "secret": "your_qq_app_secret",
+      "enabled": true
+    },
+    {
+      "type": "dingtalk",
+      "name": "dingtalk-main",
+      "id": "your_dingtalk_client_id",
+      "secret": "your_dingtalk_client_secret",
+      "enabled": false
+    }
+  ],
+  "pi": {
+    "cwd": ".",
+    "timeoutMs": 120000
+  }
+}

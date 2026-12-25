@@ -1,36 +1,30 @@
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
+import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
 import { PiBridge } from "./src/pi-bridge";
 
-const qqAppId = process.env.QQBOT_APP_ID;
-const qqAppSecret = process.env.QQBOT_APP_SECRET;
-const dingtalkClientId = process.env.DINGTALK_CLIENT_ID;
-const dingtalkClientSecret = process.env.DINGTALK_CLIENT_SECRET;
+const config = await loadConfig();
+const enabledChannels = config.channels.filter((c) => c.enabled);
 
-const enableQQ = Boolean(qqAppId && qqAppSecret);
-const enableDingTalk = Boolean(dingtalkClientId && dingtalkClientSecret);
-
-if (!enableQQ && !enableDingTalk) {
-  console.error(
-    "No bot credentials configured. Set QQBOT_APP_ID/QQBOT_APP_SECRET and/or DINGTALK_CLIENT_ID/DINGTALK_CLIENT_SECRET."
-  );
+if (enabledChannels.length === 0) {
+  console.error("No enabled channels in config. Set enabled: true for at least one channel in config.json.");
   process.exit(1);
 }
 
 const pi = new PiBridge({
-  bin: process.env.PI_BIN,
-  cwd: process.env.PI_CWD,
-  model: process.env.PI_MODEL,
-  sessionDir: process.env.PI_SESSION_DIR,
-  timeoutMs: process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined,
+  bin: config.pi?.bin || process.env.PI_BIN,
+  cwd: config.pi?.cwd || process.env.PI_CWD,
+  model: config.pi?.model || process.env.PI_MODEL,
+  sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
+  timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
 });
 
 const stoppers: Array<() => void | Promise<void>> = [];
 
-if (enableQQ) {
+async function startQQChannel(channel: ChannelConfig, label: string): Promise<() => void | Promise<void>> {
   const bot = new QQBot({
-    appId: qqAppId!,
-    appSecret: qqAppSecret!,
+    appId: channel.id,
+    appSecret: channel.secret,
     logger: console,
   });
 
@@ -45,33 +39,38 @@ if (enableQQ) {
     }
 
     const sessionId = `qq-c2c-${msg.author.id}`;
-    console.log(`[QQ C2C] ${msg.author.id}: ${content}`);
+    console.log(`[${label}] ${msg.author.id}: ${content}`);
 
     try {
       const reply = await pi.ask(sessionId, content);
       await bot.sendText(msg.replyTarget, reply);
     } catch (err) {
-      console.error(`[QQ C2C] pi bridge error for ${msg.author.id}:`, err);
+      console.error(`[${label}] pi bridge error for ${msg.author.id}:`, err);
       await bot.sendText(msg.replyTarget, "抱歉，处理消息时出错了，请稍后再试。");
     }
   });
 
   await bot.start();
-  stoppers.push(() => bot.stop());
-  console.log("QQ Bot started (C2C -> pi CLI bridge).");
+  console.log(`[${label}] QQ channel started (C2C -> pi CLI bridge).`);
+  return () => bot.stop();
 }
 
-if (enableDingTalk) {
-  const dingtalk = await startDingTalkBot({
-    clientId: dingtalkClientId!,
-    clientSecret: dingtalkClientSecret!,
-    pi,
-  });
-  stoppers.push(() => dingtalk.stop());
+for (const [idx, channel] of enabledChannels.entries()) {
+  const label = channel.name ?? `${channel.type}#${idx + 1}`;
+  if (channel.type === "qq") {
+    stoppers.push(await startQQChannel(channel, label));
+  } else if (channel.type === "dingtalk") {
+    const dingtalk = await startDingTalkBot({
+      clientId: channel.id,
+      clientSecret: channel.secret,
+      pi,
+    });
+    stoppers.push(() => dingtalk.stop());
+  }
 }
 
 const shutdown = async () => {
-  console.log("Shutting down bots...");
+  console.log("Shutting down channels...");
   await Promise.allSettled(stoppers.map((stop) => stop()));
   process.exit(0);
 };
