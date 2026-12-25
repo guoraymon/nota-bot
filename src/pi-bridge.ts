@@ -1,4 +1,4 @@
-import { mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { SafetyGuard } from "./safety";
 
@@ -65,6 +65,38 @@ export class PiBridge {
     if (this.safety?.guardrailPrompt) {
       this.guardrailPromptFile = this.writePromptFile("guardrail-prompt.md", this.safety.guardrailPrompt);
     }
+    this.loadSessionEpochs();
+  }
+
+  private get sessionEpochsPath(): string {
+    return join(this.cwd, ".pi", "sessions.json");
+  }
+
+  private loadSessionEpochs(): void {
+    const filePath = this.sessionEpochsPath;
+    if (!existsSync(filePath)) {
+      return;
+    }
+    try {
+      const data = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, number>;
+      for (const [k, v] of Object.entries(data)) {
+        if (typeof v === "number") {
+          this.sessionEpochs.set(k, v);
+        }
+      }
+    } catch {
+      // ignore corrupted file
+    }
+  }
+
+  private saveSessionEpochs(): void {
+    const piDir = join(this.cwd, ".pi");
+    mkdirSync(piDir, { recursive: true });
+    writeFileSync(
+      this.sessionEpochsPath,
+      JSON.stringify(Object.fromEntries(this.sessionEpochs), null, 2) + "\n",
+      "utf8"
+    );
   }
 
   private writePromptFile(filename: string, content: string): string {
@@ -101,6 +133,7 @@ export class PiBridge {
     const trimmed = prompt.trim();
     if (trimmed === "/reset" || trimmed === "/new") {
       this.sessionEpochs.set(sessionId, Date.now());
+      this.saveSessionEpochs();
       console.log(`[PiBridge] reset session for ${sessionId}`);
       return Promise.resolve("已开启新对话，之前的上下文已清空。");
     }

@@ -20,14 +20,44 @@ interface DingTalkRobotMessage {
   };
 }
 
+function hasMarkdown(text: string): boolean {
+  return /(^|\n)\s*(#{1,6}\s|[-*+]\s|\d+\.\s|```|>)|\*\*[^*]+\*\*|`[^`]+`/.test(text);
+}
+
+function extractTitle(text: string): string {
+  const firstLine = text
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[#>*\-\s`]+/, "").replace(/[*`]/g, "").trim())
+    .find((line) => line.length > 0);
+  return (firstLine ?? "消息回复").slice(0, 32);
+}
+
+function normalizeDingTalkMarkdown(text: string): string {
+  // DingTalk collapses single newlines outside fenced code blocks unless lines end with two spaces.
+  const parts = text.split(/(```[\s\S]*?```)/g);
+  return parts
+    .map((part, idx) => (idx % 2 === 1 ? part : part.replace(/(?<!  )\r?\n(?!\r?\n)/g, "  \n")))
+    .join("");
+}
+
 async function replyViaWebhook(sessionWebhook: string, content: string): Promise<void> {
+  const payload = hasMarkdown(content)
+    ? {
+        msgtype: "markdown",
+        markdown: {
+          title: extractTitle(content),
+          text: normalizeDingTalkMarkdown(content),
+        },
+      }
+    : {
+        msgtype: "text",
+        text: { content },
+      };
+
   const res = await fetch(sessionWebhook, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      msgtype: "text",
-      text: { content },
-    }),
+    body: JSON.stringify(payload),
   });
 
   if (!res.ok) {
