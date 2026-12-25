@@ -4,6 +4,8 @@ export interface PiBridgeOptions {
   model?: string;
   sessionDir?: string;
   systemPromptFile?: string;
+  noTools?: boolean;
+  tools?: string[];
   timeoutMs?: number;
 }
 
@@ -17,6 +19,8 @@ export class PiBridge {
   private readonly model?: string;
   private readonly sessionDir?: string;
   private readonly systemPromptFile?: string;
+  private readonly noTools: boolean;
+  private readonly tools?: string[];
   private readonly timeoutMs: number;
   private readonly queues = new Map<string, Promise<unknown>>();
 
@@ -26,6 +30,8 @@ export class PiBridge {
     this.model = options.model;
     this.sessionDir = options.sessionDir;
     this.systemPromptFile = options.systemPromptFile;
+    this.noTools = options.noTools ?? true;
+    this.tools = options.tools;
     this.timeoutMs = options.timeoutMs ?? 120_000;
   }
 
@@ -60,6 +66,11 @@ export class PiBridge {
     const promptFile = options.systemPromptFile ?? this.systemPromptFile;
     if (promptFile) {
       args.push("--append-system-prompt", promptFile);
+    }
+    if (this.tools && this.tools.length > 0) {
+      args.push("--tools", this.tools.join(","));
+    } else if (this.noTools) {
+      args.push("--no-tools", "--no-mcp");
     }
     args.push("--", prompt);
 

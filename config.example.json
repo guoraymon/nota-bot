@@ -19,6 +19,7 @@
   ],
   "pi": {
     "cwd": ".",
+    "noTools": true,
     "timeoutMs": 120000
   }
 }

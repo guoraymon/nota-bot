@@ -23,6 +23,8 @@ const pi = new PiBridge({
   model: config.pi?.model || process.env.PI_MODEL,
   sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
   systemPromptFile: defaultPersona?.filePath,
+  noTools: config.pi?.noTools ?? true,
+  tools: config.pi?.tools,
   timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
 });
 
