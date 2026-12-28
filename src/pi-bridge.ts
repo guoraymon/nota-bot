@@ -28,6 +28,11 @@ export type PiAskOptions = AgentAskOptions;
 
 const MCP_TOKEN_ENV_VAR = "NOTA_MCP_TOKEN";
 
+const DEFAULT_VISION_PROMPT = [
+  "请客观、简洁地描述图片中的关键内容。",
+  "如果是截图、报错、聊天记录、表格或界面，请准确提取其中可见的关键文字、数字、状态与异常信息；不要臆测看不清的内容，也不要寒暄。",
+].join("\n");
+
 export class PiBridge implements AgentBridge {
   private readonly bin: string;
   private readonly cwd: string;
@@ -164,7 +169,72 @@ export class PiBridge implements AgentBridge {
     return task;
   }
 
+  private async describeImages(images: string[], userPrompt: string): Promise<string> {
+    const args = ["-p", "--no-session", "--no-tools", "--no-mcp"];
+    if (this.model) {
+      args.push("--model", this.model);
+    }
+    args.push("--");
+    for (const imgPath of images) {
+      args.push(`@${imgPath}`);
+    }
+
+    const visionInput = userPrompt.trim()
+      ? `${DEFAULT_VISION_PROMPT}\n\n用户附带的文字问题（供聚焦重点）：${userPrompt.trim()}`
+      : DEFAULT_VISION_PROMPT;
+
+    const proc = Bun.spawn([this.bin, ...args], {
+      cwd: this.cwd,
+      env: process.env,
+      stdin: new TextEncoder().encode(visionInput),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      proc.kill();
+    }, this.timeoutMs);
+
+    try {
+      const [stdout, stderr, exitCode] = await Promise.all([
+        new Response(proc.stdout).text(),
+        new Response(proc.stderr).text(),
+        proc.exited,
+      ]);
+
+      if (timedOut) {
+        throw new Error(`pi vision timed out after ${this.timeoutMs}ms`);
+      }
+      if (exitCode !== 0) {
+        const detail = stderr.trim() || stdout.trim() || `exit code ${exitCode}`;
+        throw new Error(`pi vision failed (${exitCode}): ${detail}`);
+      }
+
+      const summary = stdout.trim();
+      if (!summary) {
+        throw new Error("pi vision returned empty summary");
+      }
+      return summary;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   private async run(sessionId: string, prompt: string, options: PiAskOptions): Promise<string> {
+    let effectivePrompt = prompt;
+    if (options.images && options.images.length > 0) {
+      const summary = await this.describeImages(options.images, prompt);
+      effectivePrompt = [
+        `[用户发送了 ${options.images.length} 张图片，识图摘要如下]`,
+        summary,
+        "",
+        "[用户消息]",
+        prompt,
+      ].join("\n");
+    }
+
     const args = ["-p", "--session-id", sessionId];
     if (this.model) {
       args.push("--model", this.model);
@@ -195,13 +265,6 @@ export class PiBridge implements AgentBridge {
     } else if (this.noTools) {
       args.push("--no-tools", "--no-mcp");
     }
-    if (options.images && options.images.length > 0) {
-      args.push("--");
-      for (const imgPath of options.images) {
-        args.push(`@${imgPath}`);
-      }
-    }
-
     const env = this.mcpServer
       ? { ...process.env, [MCP_TOKEN_ENV_VAR]: this.mcpServer.token }
       : process.env;
@@ -209,7 +272,7 @@ export class PiBridge implements AgentBridge {
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: this.cwd,
       env,
-      stdin: new TextEncoder().encode(prompt),
+      stdin: new TextEncoder().encode(effectivePrompt),
       stdout: "pipe",
       stderr: "pipe",
     });
