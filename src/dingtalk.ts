@@ -20,6 +20,8 @@ interface DingTalkRichTextItem {
 
 interface DingTalkRobotMessage {
   conversationType?: string;
+  conversationId?: string;
+  conversationTitle?: string;
   msgtype?: string;
   robotCode?: string;
   senderId?: string;
@@ -147,7 +149,8 @@ function normalizeDingTalkMarkdown(text: string): string {
     .join("");
 }
 
-async function replyViaWebhook(sessionWebhook: string, content: string): Promise<void> {
+async function replyViaWebhook(sessionWebhook: string, content: string, atUserId?: string): Promise<void> {
+  const at = atUserId ? { atUserIds: [atUserId] } : undefined;
   const payload = hasMarkdown(content)
     ? {
         msgtype: "markdown",
@@ -155,10 +158,12 @@ async function replyViaWebhook(sessionWebhook: string, content: string): Promise
           title: extractTitle(content),
           text: normalizeDingTalkMarkdown(content),
         },
+        ...(at ? { at } : {}),
       }
     : {
         msgtype: "text",
         text: { content },
+        ...(at ? { at } : {}),
       };
 
   const res = await fetch(sessionWebhook, {
@@ -193,8 +198,9 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
       return;
     }
 
-    // Only handle 1:1 private messages ("1" = single chat, "2" = group chat).
-    if (data.conversationType !== "1") {
+    // Handle both 1:1 private messages ("1") and group @-mentions ("2").
+    const isGroup = data.conversationType === "2";
+    if (data.conversationType !== "1" && !isGroup) {
       return;
     }
 
@@ -205,12 +211,22 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     if (!parsed || !webhook || !userId) {
       return;
     }
+    if (isGroup && !data.conversationId) {
+      return;
+    }
 
     const robotCode = data.robotCode ?? options.clientId;
-    const content = parsed.text || "请查看这张图片并回复我。";
-    const sessionId = `dingtalk-c2c-${userId}`;
+    const rawContent = parsed.text || "请查看这张图片并回复我。";
+    const senderName = data.senderNick ?? userId;
+    const safeGroupId = data.conversationId?.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const sessionId = isGroup ? `dingtalk-group-${safeGroupId}` : `dingtalk-c2c-${userId}`;
+    const prompt = isGroup ? `[群成员 ${senderName}]: ${rawContent}` : rawContent;
+    const atUserId = isGroup ? data.senderStaffId : undefined;
+    const logScope = isGroup
+      ? `[DingTalk Group ${data.conversationTitle ?? safeGroupId}]`
+      : "[DingTalk C2C]";
     console.log(
-      `[DingTalk C2C] ${data.senderNick ?? userId}: ${content}${parsed.downloadCodes.length > 0 ? ` [${parsed.downloadCodes.length} image(s)]` : ""}`
+      `${logScope} ${senderName}: ${rawContent}${parsed.downloadCodes.length > 0 ? ` [${parsed.downloadCodes.length} image(s)]` : ""}`
     );
 
     const downloadedImages: string[] = [];
@@ -218,18 +234,18 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
       for (const code of parsed.downloadCodes) {
         downloadedImages.push(await downloadImage(code, robotCode));
       }
-      const reply = await options.agent.ask(sessionId, content, {
+      const reply = await options.agent.ask(sessionId, prompt, {
         systemPromptFile: options.systemPromptFile,
-        onProgress: (text) => replyViaWebhook(webhook, text),
+        onProgress: (text) => replyViaWebhook(webhook, text, atUserId),
         images: downloadedImages.length > 0 ? downloadedImages : undefined,
       });
-      await replyViaWebhook(webhook, reply);
+      await replyViaWebhook(webhook, reply, atUserId);
     } catch (err) {
-      console.error(`[DingTalk C2C] agent bridge error for ${userId}:`, err);
+      console.error(`${logScope} agent bridge error for ${userId}:`, err);
       try {
-        await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。");
+        await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。", atUserId);
       } catch (replyErr) {
-        console.error("[DingTalk C2C] failed to send error reply:", replyErr);
+        console.error(`${logScope} failed to send error reply:`, replyErr);
       }
     } finally {
       for (const imgPath of downloadedImages) {
@@ -243,7 +259,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
   });
 
   await client.connect();
-  console.log("DingTalk Bot started (Stream C2C -> agent bridge).");
+  console.log("DingTalk Bot started (Stream C2C & Group -> agent bridge).");
 
   return {
     stop: () => client.disconnect(),
