@@ -13,8 +13,32 @@ const SENSITIVE_PATTERNS: readonly RegExp[] = [
 const MAX_LIST_ENTRIES = 200;
 const MAX_FIND_RESULTS = 100;
 const MAX_GREP_MATCHES = 50;
+const MAX_GREP_PER_FILE = 10;
 const MAX_READ_LINES = 250;
 const MAX_FILE_BYTES = 1_000_000;
+
+const RG_EXCLUDE_GLOBS = [
+  "!.git/**",
+  "!node_modules/**",
+  "!.svn/**",
+  "!.hg/**",
+  "!dist/**",
+  "!build/**",
+  "!target/**",
+  "!.env",
+  "!.env.*",
+  "!config.json",
+  "!id_rsa",
+  "!id_ed25519",
+  "!*.pem",
+  "!*.key",
+  "!*.p12",
+  "!*.pfx",
+  "!*.jks",
+  "!*.keystore",
+  "!secret.*",
+  "!secrets.*",
+] as const;
 
 function isSensitiveSegment(segment: string): boolean {
   const lower = segment.toLowerCase();
@@ -180,36 +204,59 @@ export class ScopedFsGuard {
             throw new Error("query must not be empty");
           }
           const { rootReal, targetReal } = this.resolveSafePath(String(args.path ?? ""));
-          const regex = new RegExp(query, "i");
-          const filesToSearch: Array<{ fileReal: string; relUnix: string }> = [];
+          const rgBin = Bun.which("rg") ?? "rg";
+          const rgArgs = [
+            "--no-heading",
+            "--with-filename",
+            "--line-number",
+            "--color=never",
+            "--ignore-case",
+            "--no-follow",
+            "--max-filesize=1M",
+            `--max-count=${MAX_GREP_PER_FILE}`,
+            ...RG_EXCLUDE_GLOBS.flatMap((g) => ["--glob", g]),
+            "--",
+            query,
+            targetReal,
+          ];
 
-          this.walkFiles(rootReal, targetReal, (fileReal, relUnix) => {
-            filesToSearch.push({ fileReal, relUnix });
-            return filesToSearch.length < 2000;
+          const proc = Bun.spawn([rgBin, ...rgArgs], {
+            stdin: "ignore",
+            stdout: "pipe",
+            stderr: "pipe",
           });
 
+          const [stdout, stderr, exitCode] = await Promise.all([
+            new Response(proc.stdout).text(),
+            new Response(proc.stderr).text(),
+            proc.exited,
+          ]);
+
+          if (exitCode === 1) {
+            return "(no matches)";
+          }
+          if (exitCode !== 0) {
+            throw new Error(`rg failed (${exitCode}): ${stderr.trim() || "unknown error"}`);
+          }
+
           const matches: string[] = [];
-          for (const { fileReal, relUnix } of filesToSearch) {
+          for (const rawLine of stdout.split(/\r?\n/)) {
+            if (!rawLine) {
+              continue;
+            }
+            // Format: <path>:<line>:<text> (on Windows <path> starts with drive letter e.g. D:\...)
+            const match = /^((?:[A-Za-z]:)?[^:]+):(\d+):(.*)$/.exec(rawLine);
+            if (!match) {
+              continue;
+            }
+            const [, filePath, lineNum, lineText] = match;
+            const relUnix = relative(rootReal, filePath!).split(sep).join("/");
+            if (relUnix.startsWith("..") || relUnix.split("/").some((seg) => isSensitiveSegment(seg))) {
+              continue;
+            }
+            matches.push(`${relUnix}:${lineNum}: ${lineText!.slice(0, 200)}`);
             if (matches.length >= MAX_GREP_MATCHES) {
               break;
-            }
-            const stat = statSync(fileReal);
-            if (stat.size > MAX_FILE_BYTES) {
-              continue;
-            }
-            const text = await Bun.file(fileReal).text();
-            if (text.includes("\u0000")) {
-              continue;
-            }
-            const lines = text.split(/\r?\n/);
-            for (let i = 0; i < lines.length; i++) {
-              const line = lines[i]!;
-              if (regex.test(line)) {
-                matches.push(`${relUnix}:${i + 1}: ${line.slice(0, 200)}`);
-                if (matches.length >= MAX_GREP_MATCHES) {
-                  break;
-                }
-              }
             }
           }
 
