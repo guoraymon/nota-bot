@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
+import type { AgentBridge } from "./src/agent-bridge";
 import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
 import { HostToolServer } from "./src/mcp/host-tool-server";
@@ -57,7 +58,7 @@ if (config.allowedPaths && config.allowedPaths.length > 0) {
   console.log(`Scoped read-only MCP started at ${mcpEndpoint.url} (${config.allowedPaths.length} allowed path(s))`);
 }
 
-const pi = new PiBridge({
+const agent: AgentBridge = new PiBridge({
   bin: config.pi?.bin || process.env.PI_BIN,
   cwd: config.pi?.cwd || process.env.PI_CWD,
   model: config.pi?.model || process.env.PI_MODEL,
@@ -97,16 +98,16 @@ async function startQQChannel(
     console.log(`[${label}] ${msg.author.id}: ${content}`);
 
     try {
-      const reply = await pi.ask(sessionId, content, { systemPromptFile });
+      const reply = await agent.ask(sessionId, content, { systemPromptFile });
       await bot.sendText(msg.replyTarget, reply);
     } catch (err) {
-      console.error(`[${label}] pi bridge error for ${msg.author.id}:`, err);
+      console.error(`[${label}] agent bridge error for ${msg.author.id}:`, err);
       await bot.sendText(msg.replyTarget, "抱歉，处理消息时出错了，请稍后再试。");
     }
   });
 
   await bot.start();
-  console.log(`[${label}] QQ channel started (C2C -> pi CLI bridge).`);
+  console.log(`[${label}] QQ channel started (C2C -> agent bridge).`);
   return () => bot.stop();
 }
 
@@ -125,7 +126,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
     const dingtalk = await startDingTalkBot({
       clientId: channel.id,
       clientSecret: channel.secret,
-      pi,
+      agent,
       systemPromptFile,
     });
     stoppers.push(() => dingtalk.stop());

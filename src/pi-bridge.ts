@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { AgentAskOptions, AgentBridge } from "./agent-bridge";
 import type { SafetyGuard } from "./safety";
 
 export interface PiMcpServerConfig {
@@ -23,13 +24,11 @@ export interface PiBridgeOptions {
   workspacePrompt?: string;
 }
 
-export interface PiAskOptions {
-  systemPromptFile?: string;
-}
+export type PiAskOptions = AgentAskOptions;
 
 const MCP_TOKEN_ENV_VAR = "NOTA_MCP_TOKEN";
 
-export class PiBridge {
+export class PiBridge implements AgentBridge {
   private readonly bin: string;
   private readonly cwd: string;
   private readonly model?: string;

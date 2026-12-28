@@ -1,10 +1,10 @@
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from "dingtalk-stream";
-import type { PiBridge } from "./pi-bridge";
+import type { AgentBridge } from "./agent-bridge";
 
 export interface DingTalkBotOptions {
   clientId: string;
   clientSecret: string;
-  pi: PiBridge;
+  agent: AgentBridge;
   systemPromptFile?: string;
 }
 
@@ -101,12 +101,12 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     console.log(`[DingTalk C2C] ${data.senderNick ?? userId}: ${content}`);
 
     try {
-      const reply = await options.pi.ask(sessionId, content, {
+      const reply = await options.agent.ask(sessionId, content, {
         systemPromptFile: options.systemPromptFile,
       });
       await replyViaWebhook(webhook, reply);
     } catch (err) {
-      console.error(`[DingTalk C2C] pi bridge error for ${userId}:`, err);
+      console.error(`[DingTalk C2C] agent bridge error for ${userId}:`, err);
       try {
         await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。");
       } catch (replyErr) {
@@ -116,7 +116,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
   });
 
   await client.connect();
-  console.log("DingTalk Bot started (Stream C2C -> pi CLI bridge).");
+  console.log("DingTalk Bot started (Stream C2C -> agent bridge).");
 
   return {
     stop: () => client.disconnect(),
