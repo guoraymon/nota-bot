@@ -20,7 +20,19 @@ interface DingTalkRichTextItem {
   type?: string;
 }
 
-interface DingTalkRobotMessage {
+interface DingTalkRepliedMsg {
+  msgType?: string;
+  msgId?: string;
+  senderId?: string;
+  senderNick?: string;
+  content?: {
+    text?: string;
+    downloadCode?: string;
+    richText?: DingTalkRichTextItem[];
+  };
+}
+
+export interface DingTalkRobotMessage {
   conversationType?: string;
   conversationId?: string;
   conversationTitle?: string;
@@ -32,6 +44,8 @@ interface DingTalkRobotMessage {
   sessionWebhook?: string;
   text?: {
     content?: string;
+    isReplyMsg?: boolean;
+    repliedMsg?: DingTalkRepliedMsg;
   };
   content?: {
     downloadCode?: string;
@@ -179,26 +193,75 @@ function createDingTalkMediaClient(clientId: string, clientSecret: string) {
   return { downloadImage, sendImage };
 }
 
-function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
+function extractRichText(items: DingTalkRichTextItem[]): { texts: string[]; downloadCodes: string[] } {
+  const texts: string[] = [];
+  const downloadCodes: string[] = [];
+  for (const item of items) {
+    if (item.text?.trim()) {
+      texts.push(item.text.trim());
+    }
+    if (item.downloadCode) {
+      downloadCodes.push(item.downloadCode);
+    }
+  }
+  return { texts, downloadCodes };
+}
+
+function extractRepliedMessage(replied: DingTalkRepliedMsg): { quoteBlock: string; downloadCodes: string[] } | undefined {
+  let quoteText = "";
+  const downloadCodes: string[] = [];
+
+  if (replied.msgType === "picture") {
+    if (replied.content?.downloadCode) {
+      downloadCodes.push(replied.content.downloadCode);
+    }
+  } else if (replied.msgType === "richText" && Array.isArray(replied.content?.richText)) {
+    const rich = extractRichText(replied.content.richText);
+    quoteText = rich.texts.join("\n");
+    downloadCodes.push(...rich.downloadCodes);
+  } else {
+    quoteText = replied.content?.text?.trim() ?? "";
+    if (replied.content?.downloadCode) {
+      downloadCodes.push(replied.content.downloadCode);
+    }
+  }
+
+  if (!quoteText && downloadCodes.length === 0) {
+    return undefined;
+  }
+
+  const label = replied.senderNick ? `引用 ${replied.senderNick} 的消息` : "引用消息";
+  const bodyLines = quoteText
+    ? quoteText.split(/\r?\n/).map((line) => `> ${line}`)
+    : ["> [图片]"];
+  const quoteBlock = `[${label}]\n${bodyLines.join("\n")}`;
+  return { quoteBlock, downloadCodes };
+}
+
+export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
   if (data.msgtype === "text") {
     const text = data.text?.content?.trim() ?? "";
-    return text ? { text, downloadCodes: [] } : undefined;
+    if (!text) return undefined;
+    if (text === "/reset" || text === "/new") {
+      return { text, downloadCodes: [] };
+    }
+    if (data.text?.isReplyMsg && data.text.repliedMsg) {
+      const replied = extractRepliedMessage(data.text.repliedMsg);
+      if (replied) {
+        return {
+          text: `${replied.quoteBlock}\n\n${text}`,
+          downloadCodes: replied.downloadCodes,
+        };
+      }
+    }
+    return { text, downloadCodes: [] };
   }
   if (data.msgtype === "picture") {
     const code = data.content?.downloadCode;
     return code ? { text: "", downloadCodes: [code] } : undefined;
   }
   if (data.msgtype === "richText" && Array.isArray(data.content?.richText)) {
-    const texts: string[] = [];
-    const downloadCodes: string[] = [];
-    for (const item of data.content.richText) {
-      if (item.text?.trim()) {
-        texts.push(item.text.trim());
-      }
-      if (item.downloadCode) {
-        downloadCodes.push(item.downloadCode);
-      }
-    }
+    const { texts, downloadCodes } = extractRichText(data.content.richText);
     if (texts.length === 0 && downloadCodes.length === 0) {
       return undefined;
     }
