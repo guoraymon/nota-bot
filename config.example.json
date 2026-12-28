@@ -1,4 +1,5 @@
 {
+  "agent": "pi",
   "persona": "example",
   "contextFiles": ["contexts/example.md"],
   "channels": [
@@ -21,6 +22,10 @@
   "pi": {
     "cwd": ".",
     "noTools": true,
+    "timeoutMs": 120000
+  },
+  "claude": {
+    "cwd": ".",
     "timeoutMs": 120000
   },
   "safety": {

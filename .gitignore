@@ -30,6 +30,7 @@ contexts/*.md
 filters/*.txt
 !filters/example.txt
 .pi/
+.claude/
 
 # caches
 .eslintcache

@@ -1,6 +1,8 @@
+import type { ClaudeBridgeOptions } from "./claude-bridge";
 import type { PiBridgeOptions } from "./pi-bridge";
 import type { SafetyConfig } from "./safety";
 
+export type AgentType = "pi" | "claude";
 export type ChannelType = "qq" | "dingtalk";
 
 export interface ChannelConfig {
@@ -13,10 +15,12 @@ export interface ChannelConfig {
 }
 
 export interface AppConfig {
+  agent: AgentType;
   persona?: string;
   contextFiles?: string[];
   channels: ChannelConfig[];
   pi?: Omit<PiBridgeOptions, "safety" | "mcpServer" | "workspacePrompt" | "contextFiles">;
+  claude?: Omit<ClaudeBridgeOptions, "safety" | "contextFiles" | "allowedPaths" | "workspacePrompt">;
   safety?: SafetyConfig;
   allowedPaths?: string[];
 }
@@ -49,11 +53,18 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
     };
   });
 
+  const agent = raw.agent ?? "pi";
+  if (agent !== "pi" && agent !== "claude") {
+    throw new Error(`Invalid config in ${configPath}: "agent" must be "pi" or "claude"`);
+  }
+
   return {
+    agent,
     persona: raw.persona,
     contextFiles: raw.contextFiles,
     channels,
     pi: raw.pi,
+    claude: raw.claude,
     safety: raw.safety,
     allowedPaths: raw.allowedPaths,
   };

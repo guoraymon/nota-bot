@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import type { AgentBridge } from "./src/agent-bridge";
+import { ClaudeBridge } from "./src/claude-bridge";
 import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
 import { HostToolServer } from "./src/mcp/host-tool-server";
@@ -41,37 +42,65 @@ if (safety.enabled) {
 
 const stoppers: Array<() => void | Promise<void>> = [];
 
-const TOOL_BOUNDARY_PROMPT = [
+const PI_TOOL_BOUNDARY_PROMPT = [
   "## 只读代码查阅工具说明",
   "你可以使用 `nota_fs` 提供的只读工具（`list_dir`、`find_files`、`grep_text`、`read_file`）按路径查阅项目代码。",
   "你没有终端/命令行工具，也无法修改文件或访问未授权的本地路径；如果工具拒绝访问或用户要求执行命令，请直接用自然语言礼貌拒绝，不要尝试调用不存在的工具。",
 ].join("\n");
 
-let mcpEndpoint: { url: string; token: string } | undefined;
-let workspacePrompt: string | undefined;
-if (config.allowedPaths && config.allowedPaths.length > 0) {
-  const fsGuard = new ScopedFsGuard(config.allowedPaths);
-  const toolServer = new HostToolServer(fsGuard.createTools());
-  mcpEndpoint = toolServer.start();
-  stoppers.push(() => toolServer.stop());
-  workspacePrompt = TOOL_BOUNDARY_PROMPT;
-  console.log(`Scoped read-only MCP started at ${mcpEndpoint.url} (${config.allowedPaths.length} allowed path(s))`);
-}
+const CLAUDE_TOOL_BOUNDARY_PROMPT = [
+  "## 只读代码查阅工具说明",
+  "你只能使用只读工具（`Read`、`Grep`、`Glob`）查阅已授权目录中的项目代码。",
+  "你没有终端/命令行工具，也无法修改文件或访问未授权的本地路径；如果工具拒绝访问或用户要求执行命令，请直接用自然语言礼貌拒绝。",
+].join("\n");
 
-const agent: AgentBridge = new PiBridge({
-  bin: config.pi?.bin || process.env.PI_BIN,
-  cwd: config.pi?.cwd || process.env.PI_CWD,
-  model: config.pi?.model || process.env.PI_MODEL,
-  sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
-  systemPromptFile: defaultPersona?.filePath,
-  contextFiles,
-  noTools: config.pi?.noTools ?? true,
-  tools: config.pi?.tools,
-  timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
-  safety,
-  mcpServer: mcpEndpoint,
-  workspacePrompt,
-});
+let agent: AgentBridge;
+if (config.agent === "claude") {
+  const allowedPaths = config.allowedPaths ?? [];
+  agent = new ClaudeBridge({
+    bin: config.claude?.bin || process.env.CLAUDE_BIN,
+    cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
+    model: config.claude?.model || process.env.CLAUDE_MODEL,
+    systemPromptFile: defaultPersona?.filePath,
+    contextFiles,
+    allowedPaths,
+    allowedTools: config.claude?.allowedTools,
+    denyPatterns: config.claude?.denyPatterns,
+    timeoutMs:
+      config.claude?.timeoutMs ??
+      (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
+    safety,
+    workspacePrompt: allowedPaths.length > 0 ? CLAUDE_TOOL_BOUNDARY_PROMPT : undefined,
+  });
+  console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
+} else {
+  let mcpEndpoint: { url: string; token: string } | undefined;
+  let workspacePrompt: string | undefined;
+  if (config.allowedPaths && config.allowedPaths.length > 0) {
+    const fsGuard = new ScopedFsGuard(config.allowedPaths);
+    const toolServer = new HostToolServer(fsGuard.createTools());
+    mcpEndpoint = toolServer.start();
+    stoppers.push(() => toolServer.stop());
+    workspacePrompt = PI_TOOL_BOUNDARY_PROMPT;
+    console.log(`Scoped read-only MCP started at ${mcpEndpoint.url} (${config.allowedPaths.length} allowed path(s))`);
+  }
+
+  agent = new PiBridge({
+    bin: config.pi?.bin || process.env.PI_BIN,
+    cwd: config.pi?.cwd || process.env.PI_CWD,
+    model: config.pi?.model || process.env.PI_MODEL,
+    sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
+    systemPromptFile: defaultPersona?.filePath,
+    contextFiles,
+    noTools: config.pi?.noTools ?? true,
+    tools: config.pi?.tools,
+    timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
+    safety,
+    mcpServer: mcpEndpoint,
+    workspacePrompt,
+  });
+  console.log("Using PiBridge");
+}
 
 async function startQQChannel(
   channel: ChannelConfig,
