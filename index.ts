@@ -54,8 +54,82 @@ const CLAUDE_TOOL_BOUNDARY_PROMPT = [
   "你没有终端/命令行工具，也无法修改文件或访问未授权的本地路径；如果工具拒绝访问或用户要求执行命令，请直接用自然语言礼貌拒绝。",
 ].join("\n");
 
+const HYBRID_MAIN_PROMPT = [
+  "## 代码助手委派说明",
+  "日常闲聊和常识问题直接按角色口吻回复，不要调用工具。",
+  "当用户询问项目代码、数值公式、配置、协议或具体实现细节时，调用 `ask_code_assistant` 工具查证客观事实，拿到结果后再用你的角色口吻简洁自然地转述给用户（不要暴露本机盘符或完整绝对路径）。",
+  "你没有直接读写本地文件或执行命令的能力；如果用户要求修改代码或执行命令，请礼貌拒绝。",
+].join("\n");
+
+const HYBRID_SUBTASK_PROMPT = [
+  "## 角色定位",
+  "你是一个客观、简洁的只读代码查阅助手，负责根据问题查阅授权目录中的项目代码、配置与协议，并直接返回准确的结论、公式、关键文件名与方法名。",
+  "不需要寒暄或扮演聊天角色；回答中不要包含本机盘符或完整本地绝对路径，只使用项目内相对路径。",
+  "",
+  CLAUDE_TOOL_BOUNDARY_PROMPT,
+].join("\n");
+
 let agent: AgentBridge;
-if (config.agent === "claude") {
+if (config.agent === "pi" && config.taskAgent === "claude") {
+  const allowedPaths = config.allowedPaths ?? [];
+  const claude = new ClaudeBridge({
+    bin: config.claude?.bin || process.env.CLAUDE_BIN,
+    cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
+    model: config.claude?.model || process.env.CLAUDE_MODEL,
+    contextFiles,
+    allowedPaths,
+    allowedTools: config.claude?.allowedTools,
+    denyPatterns: config.claude?.denyPatterns,
+    timeoutMs:
+      config.claude?.timeoutMs ??
+      (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
+    safety,
+    workspacePrompt: HYBRID_SUBTASK_PROMPT,
+  });
+
+  const toolServer = new HostToolServer([
+    {
+      name: "ask_code_assistant",
+      description:
+        "Delegate a project codebase, game formula, config, or protocol lookup to the read-only code research assistant and return factual findings.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          question: {
+            type: "string",
+            description: "Clear, self-contained question to investigate in the project codebase.",
+          },
+        },
+        required: ["question"],
+        additionalProperties: false,
+      },
+      handler: async (args) => {
+        const question = String(args.question ?? "").trim();
+        if (!question) {
+          throw new Error("question must not be empty");
+        }
+        return await claude.ask(`code-assistant-${Date.now()}`, question);
+      },
+    },
+  ]);
+  const mcpEndpoint = toolServer.start();
+  stoppers.push(() => toolServer.stop());
+
+  agent = new PiBridge({
+    bin: config.pi?.bin || process.env.PI_BIN,
+    cwd: config.pi?.cwd || process.env.PI_CWD,
+    model: config.pi?.model || process.env.PI_MODEL,
+    sessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
+    systemPromptFile: defaultPersona?.filePath,
+    contextFiles,
+    noTools: true,
+    timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
+    safety,
+    mcpServer: mcpEndpoint,
+    workspacePrompt: HYBRID_MAIN_PROMPT,
+  });
+  console.log(`Using PiBridge (main) -> ClaudeBridge (taskAgent MCP tool at ${mcpEndpoint.url})`);
+} else if (config.agent === "claude") {
   const allowedPaths = config.allowedPaths ?? [];
   agent = new ClaudeBridge({
     bin: config.claude?.bin || process.env.CLAUDE_BIN,

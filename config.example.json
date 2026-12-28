@@ -1,5 +1,6 @@
 {
   "agent": "pi",
+  "taskAgent": "claude",
   "persona": "example",
   "contextFiles": ["contexts/example.md"],
   "channels": [

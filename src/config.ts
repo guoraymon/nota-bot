@@ -16,6 +16,7 @@ export interface ChannelConfig {
 
 export interface AppConfig {
   agent: AgentType;
+  taskAgent?: AgentType;
   persona?: string;
   contextFiles?: string[];
   channels: ChannelConfig[];
@@ -57,9 +58,14 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
   if (agent !== "pi" && agent !== "claude") {
     throw new Error(`Invalid config in ${configPath}: "agent" must be "pi" or "claude"`);
   }
+  const taskAgent = raw.taskAgent;
+  if (taskAgent !== undefined && taskAgent !== "pi" && taskAgent !== "claude") {
+    throw new Error(`Invalid config in ${configPath}: "taskAgent" must be "pi" or "claude"`);
+  }
 
   return {
     agent,
+    taskAgent,
     persona: raw.persona,
     contextFiles: raw.contextFiles,
     channels,
