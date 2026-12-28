@@ -27,7 +27,8 @@
   },
   "claude": {
     "cwd": ".",
-    "timeoutMs": 120000
+    "timeoutMs": 600000,
+    "maxTurns": 30
   },
   "safety": {
     "enabled": true,

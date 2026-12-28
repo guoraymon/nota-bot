@@ -14,6 +14,7 @@ export interface ClaudeBridgeOptions {
   allowedTools?: string[];
   denyPatterns?: string[];
   timeoutMs?: number;
+  maxTurns?: number;
   safety?: SafetyGuard;
   workspacePrompt?: string;
 }
@@ -56,7 +57,8 @@ export class ClaudeBridge implements AgentBridge {
   private readonly allowedPaths: readonly string[];
   private readonly allowedTools: readonly string[];
   private readonly denyPatterns: readonly string[];
-  private readonly timeoutMs: number;
+  private readonly timeoutMs?: number;
+  private readonly maxTurns?: number;
   private readonly safety?: SafetyGuard;
   private readonly workspacePrompt?: string;
   private readonly defaultSystemPromptPath?: string;
@@ -73,7 +75,8 @@ export class ClaudeBridge implements AgentBridge {
     this.allowedPaths = (options.allowedPaths ?? []).map((p) => resolve(p));
     this.allowedTools = options.allowedTools ?? [...DEFAULT_ALLOWED_TOOLS];
     this.denyPatterns = options.denyPatterns ?? [];
-    this.timeoutMs = options.timeoutMs ?? 120_000;
+    this.timeoutMs = options.timeoutMs === undefined ? 600_000 : options.timeoutMs > 0 ? options.timeoutMs : undefined;
+    this.maxTurns = options.maxTurns === undefined ? 30 : options.maxTurns > 0 ? options.maxTurns : undefined;
     this.safety = options.safety;
     this.workspacePrompt = options.workspacePrompt;
 
@@ -232,6 +235,10 @@ export class ClaudeBridge implements AgentBridge {
       args.push("--model", this.model);
     }
 
+    if (this.maxTurns) {
+      args.push("--max-turns", String(this.maxTurns));
+    }
+
     const promptFile = this.resolveSystemPromptFile(options.systemPromptFile);
     if (promptFile) {
       args.push("--system-prompt-file", promptFile);
@@ -266,10 +273,12 @@ export class ClaudeBridge implements AgentBridge {
     });
 
     let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      proc.kill();
-    }, this.timeoutMs);
+    const timer = this.timeoutMs
+      ? setTimeout(() => {
+          timedOut = true;
+          proc.kill();
+        }, this.timeoutMs)
+      : undefined;
 
     try {
       const [stdout, stderr, exitCode] = await Promise.all([
@@ -300,7 +309,9 @@ export class ClaudeBridge implements AgentBridge {
       }
       return reply;
     } finally {
-      clearTimeout(timer);
+      if (timer) {
+        clearTimeout(timer);
+      }
     }
   }
 }

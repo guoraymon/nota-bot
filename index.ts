@@ -65,6 +65,7 @@ const HYBRID_MAIN_PROMPT = [
 const HYBRID_SUBTASK_PROMPT = [
   "## 角色定位",
   "你是一个客观、简洁的只读代码查阅助手，负责根据问题查阅授权目录中的项目代码、配置与协议，并直接返回准确的结论、公式、关键文件名与方法名。",
+  "定位到直接回答问题的核心代码与判断分支后即可收束作答，不要为了穷举所有理论边缘情况而无限扩大搜索范围。",
   "不需要寒暄或扮演聊天角色；回答中不要包含本机盘符或完整本地绝对路径，只使用项目内相对路径。",
   "",
   CLAUDE_TOOL_BOUNDARY_PROMPT,
@@ -84,6 +85,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs:
       config.claude?.timeoutMs ??
       (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
+    maxTurns: config.claude?.maxTurns,
     safety,
     workspacePrompt: HYBRID_SUBTASK_PROMPT,
   });
@@ -203,6 +205,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs:
       config.claude?.timeoutMs ??
       (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
+    maxTurns: config.claude?.maxTurns,
     safety,
     workspacePrompt: allowedPaths.length > 0 ? CLAUDE_TOOL_BOUNDARY_PROMPT : undefined,
   });
