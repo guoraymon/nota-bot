@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import type { AgentAskOptions, AgentBridge } from "./agent-bridge";
+import { TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
 import type { SafetyGuard } from "./safety";
 
 export interface ClaudeBridgeOptions {
@@ -47,6 +47,21 @@ const DEFAULT_DENY_TOOLS = [
   "WebFetch",
   "WebSearch",
 ] as const;
+
+function killProcessTree(proc: Bun.Subprocess): void {
+  if (process.platform === "win32" && proc.pid) {
+    try {
+      Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      return;
+    } catch {
+      // fall through to proc.kill()
+    }
+  }
+  proc.kill();
+}
 
 export class ClaudeBridge implements AgentBridge {
   private readonly bin: string;
@@ -200,22 +215,32 @@ export class ClaudeBridge implements AgentBridge {
       return Promise.resolve(inbound.replyText ?? "这个话题不太方便聊。");
     }
 
+    if (options.signal?.aborted) {
+      return Promise.reject(new TaskAbortedError());
+    }
+
     const prev = this.queues.get(sessionId) ?? Promise.resolve();
     const task = prev
       .catch(() => undefined)
       .then(() => this.run(sessionId, prompt, options));
 
     this.queues.set(sessionId, task);
-    task.finally(() => {
-      if (this.queues.get(sessionId) === task) {
-        this.queues.delete(sessionId);
-      }
-    });
+    task
+      .finally(() => {
+        if (this.queues.get(sessionId) === task) {
+          this.queues.delete(sessionId);
+        }
+      })
+      .catch(() => undefined);
 
     return task;
   }
 
   private async run(sessionId: string, prompt: string, options: AgentAskOptions): Promise<string> {
+    if (options.signal?.aborted) {
+      throw new TaskAbortedError();
+    }
+
     let entry = this.sessions.get(sessionId);
     if (!entry) {
       entry = { uuid: randomUUID(), initialized: false };
@@ -270,10 +295,17 @@ export class ClaudeBridge implements AgentBridge {
     });
 
     let timedOut = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(proc);
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
     const timer = this.timeoutMs
       ? setTimeout(() => {
           timedOut = true;
-          proc.kill();
+          killProcessTree(proc);
         }, this.timeoutMs)
       : undefined;
 
@@ -283,6 +315,10 @@ export class ClaudeBridge implements AgentBridge {
         new Response(proc.stderr).text(),
         proc.exited,
       ]);
+
+      if (aborted || options.signal?.aborted) {
+        throw new TaskAbortedError();
+      }
 
       if (timedOut) {
         throw new Error(`claude CLI timed out after ${this.timeoutMs}ms`);
@@ -307,6 +343,7 @@ export class ClaudeBridge implements AgentBridge {
       }
       return reply;
     } finally {
+      options.signal?.removeEventListener("abort", onAbort);
       if (timer) {
         clearTimeout(timer);
       }
