@@ -14,6 +14,13 @@ export interface ChannelConfig {
   persona?: string;
 }
 
+export interface AdminConfig {
+  enabled: boolean;
+  host?: string;
+  port?: number;
+  token?: string;
+}
+
 export interface AppConfig {
   agent: AgentType;
   taskAgent?: AgentType;
@@ -24,6 +31,7 @@ export interface AppConfig {
   claude?: Omit<ClaudeBridgeOptions, "safety" | "contextFiles" | "allowedPaths" | "workspacePrompt">;
   safety?: SafetyConfig;
   allowedPaths?: string[];
+  admin?: AdminConfig;
 }
 
 export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./config.json"): Promise<AppConfig> {
@@ -73,5 +81,13 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
     claude: raw.claude,
     safety: raw.safety,
     allowedPaths: raw.allowedPaths,
+    admin: raw.admin
+      ? {
+          enabled: Boolean(raw.admin.enabled),
+          host: raw.admin.host,
+          port: raw.admin.port,
+          token: raw.admin.token,
+        }
+      : undefined,
   };
 }

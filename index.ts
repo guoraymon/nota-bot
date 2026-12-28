@@ -1,5 +1,6 @@
 import { resolve } from "node:path";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
+import { AdminServer } from "./src/admin-server";
 import type { AgentBridge } from "./src/agent-bridge";
 import { ClaudeBridge } from "./src/claude-bridge";
 import { loadConfig, type ChannelConfig } from "./src/config";
@@ -9,6 +10,7 @@ import { ScopedFsGuard } from "./src/mcp/scoped-fs";
 import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 import { SafetyGuard } from "./src/safety";
+import { SessionHistoryReader } from "./src/session-history";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
@@ -41,6 +43,23 @@ if (safety.enabled) {
 }
 
 const stoppers: Array<() => void | Promise<void>> = [];
+
+if (config.admin?.enabled) {
+  const historyReader = new SessionHistoryReader({
+    piCwd: config.pi?.cwd || process.env.PI_CWD,
+    piSessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
+    claudeCwd: config.claude?.cwd || process.env.CLAUDE_CWD,
+  });
+  const adminServer = new AdminServer({
+    reader: historyReader,
+    host: config.admin.host,
+    port: config.admin.port,
+    token: config.admin.token,
+  });
+  const { url } = adminServer.start();
+  stoppers.push(() => adminServer.stop());
+  console.log(`Admin server listening on ${url}${config.admin.token ? " (token auth enabled)" : ""}`);
+}
 
 const PI_TOOL_BOUNDARY_PROMPT = [
   "## 只读代码查阅工具说明",
