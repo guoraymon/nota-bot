@@ -125,7 +125,6 @@ export class ClaudeBridge implements AgentBridge {
     const readToolRules = pathPatterns.flatMap((pattern) => [
       `Read(${pattern})`,
       `Grep(${pattern})`,
-      `Glob(${pattern})`,
     ]);
     const settings = {
       permissions: {
@@ -262,12 +261,10 @@ export class ClaudeBridge implements AgentBridge {
         ? `[用户附带了以下图片，请使用 Read 工具查看后再回答：\n${images.map((p) => `- ${p}`).join("\n")}\n]\n\n${prompt}`
         : prompt;
 
-    args.push("--", effectivePrompt);
-
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: this.cwd,
       env: process.env,
-      stdin: "ignore",
+      stdin: new TextEncoder().encode(effectivePrompt),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -292,7 +289,8 @@ export class ClaudeBridge implements AgentBridge {
       }
 
       if (exitCode !== 0) {
-        const detail = stderr.trim() || stdout.trim() || `exit code ${exitCode}`;
+        const parts = [stdout.trim(), stderr.trim()].filter(Boolean);
+        const detail = parts.join("\n") || `exit code ${exitCode}`;
         throw new Error(`claude CLI failed (${exitCode}): ${detail}`);
       }
 
