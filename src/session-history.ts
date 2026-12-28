@@ -10,11 +10,23 @@ export interface ToolCallSummary {
   inputPreview?: string;
 }
 
+export interface MessageUsage {
+  /** Total input context tokens for this turn (input + cacheRead + cacheWrite). */
+  contextTokens: number;
+  inputTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  /** Cache read ratio (0..1) relative to contextTokens. */
+  cacheHitRate?: number;
+}
+
 export interface HistoryMessage {
   id: string;
   role: "user" | "assistant";
   text: string;
   toolCalls?: ToolCallSummary[];
+  usage?: MessageUsage;
   timestamp: string;
 }
 
@@ -27,6 +39,8 @@ export interface SessionSummary {
   channel: HistoryChannel;
   model?: string;
   messageCount: number;
+  lastContextTokens?: number;
+  lastCacheHitRate?: number;
   preview: string;
   createdAt: string;
   updatedAt: string;
@@ -155,6 +169,42 @@ function truncatePreview(text: string, maxLen = 120): string {
   return `${singleLine.slice(0, maxLen - 3)}...`;
 }
 
+function asNonNegativeNumber(value: unknown): number {
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : 0;
+}
+
+function extractUsage(raw: unknown): MessageUsage | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const u = raw as Record<string, unknown>;
+  const hasPiFields = "input" in u || "cacheRead" in u || "output" in u;
+  const hasClaudeFields = "input_tokens" in u || "cache_read_input_tokens" in u || "output_tokens" in u;
+  if (!hasPiFields && !hasClaudeFields) return undefined;
+
+  const inputTokens = asNonNegativeNumber(hasPiFields ? u.input : u.input_tokens);
+  const cacheReadTokens = asNonNegativeNumber(hasPiFields ? u.cacheRead : u.cache_read_input_tokens);
+  const cacheWriteTokens = asNonNegativeNumber(hasPiFields ? u.cacheWrite : u.cache_creation_input_tokens);
+  const outputTokens = asNonNegativeNumber(hasPiFields ? u.output : u.output_tokens);
+  const contextTokens = inputTokens + cacheReadTokens + cacheWriteTokens;
+
+  if (contextTokens === 0 && outputTokens === 0) return undefined;
+
+  return {
+    contextTokens,
+    inputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    outputTokens,
+    cacheHitRate: contextTokens > 0 ? cacheReadTokens / contextTokens : undefined,
+  };
+}
+
+function findLastUsage(messages: readonly HistoryMessage[]): MessageUsage | undefined {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    if (messages[i]?.usage) return messages[i]!.usage;
+  }
+  return undefined;
+}
+
 function safeJsonLines(filePath: string): Record<string, unknown>[] {
   let raw: string;
   try {
@@ -226,12 +276,14 @@ function parsePiFile(filePath: string): SessionDetail | undefined {
 
     const msgTs = ts ?? (typeof msg.timestamp === "number" ? new Date(msg.timestamp).toISOString() : updatedAt);
     updatedAt = msgTs;
+    const usage = role === "assistant" ? extractUsage(msg.usage) : undefined;
 
     messages.push({
       id: typeof row.id === "string" ? row.id : `pi-${i}`,
       role,
       text,
       toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+      usage,
       timestamp: msgTs,
     });
   }
@@ -240,6 +292,7 @@ function parsePiFile(filePath: string): SessionDetail | undefined {
 
   const firstUser = messages.find((m) => m.role === "user" && m.text);
   const preview = truncatePreview(firstUser?.text || messages[0]!.text || "(无文本内容)");
+  const lastUsage = findLastUsage(messages);
 
   return {
     source: "pi",
@@ -248,6 +301,8 @@ function parsePiFile(filePath: string): SessionDetail | undefined {
     channel: inferChannel(sessionId),
     model,
     messageCount: messages.length,
+    lastContextTokens: lastUsage?.contextTokens,
+    lastCacheHitRate: lastUsage?.cacheHitRate,
     preview,
     createdAt,
     updatedAt,
@@ -290,6 +345,7 @@ function parseClaudeFile(filePath: string, uuidToSessionId: Map<string, string>)
     updatedAt = msgTs;
 
     if (rowType === "assistant") {
+      const usage = extractUsage(msg.usage);
       const apiMsgId = typeof msg.id === "string" ? msg.id : undefined;
       const existingIdx = apiMsgId ? assistantIndexByMsgId.get(apiMsgId) : undefined;
       if (existingIdx !== undefined) {
@@ -299,6 +355,9 @@ function parseClaudeFile(filePath: string, uuidToSessionId: Map<string, string>)
         }
         if (toolCalls.length > 0) {
           existing.toolCalls = [...(existing.toolCalls ?? []), ...toolCalls];
+        }
+        if (usage) {
+          existing.usage = usage;
         }
         existing.timestamp = msgTs;
         continue;
@@ -310,6 +369,7 @@ function parseClaudeFile(filePath: string, uuidToSessionId: Map<string, string>)
         role: "assistant",
         text,
         toolCalls: toolCalls.length > 0 ? toolCalls : undefined,
+        usage,
         timestamp: msgTs,
       });
       if (apiMsgId) {
@@ -329,6 +389,7 @@ function parseClaudeFile(filePath: string, uuidToSessionId: Map<string, string>)
 
   const firstUser = messages.find((m) => m.role === "user" && m.text);
   const preview = truncatePreview(firstUser?.text || messages[0]!.text || "(无文本内容)");
+  const lastUsage = findLastUsage(messages);
 
   return {
     source: "claude",
@@ -337,6 +398,8 @@ function parseClaudeFile(filePath: string, uuidToSessionId: Map<string, string>)
     channel: inferChannel(sessionId),
     model,
     messageCount: messages.length,
+    lastContextTokens: lastUsage?.contextTokens,
+    lastCacheHitRate: lastUsage?.cacheHitRate,
     preview,
     createdAt: createdAt ?? stat.birthtime.toISOString(),
     updatedAt,

@@ -202,7 +202,15 @@ export function renderAdminUi(): string {
       color: var(--text);
       border-bottom-left-radius: 4px;
     }
-    .msg-time { font-size: 11px; color: var(--muted); padding: 0 4px; }
+    .msg-time { font-size: 11px; color: var(--muted); padding: 0 4px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .usage-tag {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11px;
+      background: #eef2ff;
+      color: #3730a3;
+      padding: 1px 6px;
+      border-radius: 4px;
+    }
     details.tool-box {
       margin-top: 6px;
       background: #f9fafb;
@@ -373,6 +381,17 @@ export function renderAdminUi(): string {
       });
     }
 
+    function formatTokens(n) {
+      if (typeof n !== "number" || !Number.isFinite(n)) return "";
+      if (n >= 1000) return (n / 1000).toFixed(1) + "k";
+      return String(n);
+    }
+
+    function formatPct(rate) {
+      if (typeof rate !== "number" || !Number.isFinite(rate)) return "";
+      return Math.round(rate * 100) + "%";
+    }
+
     function escapeHtml(str) {
       return String(str ?? "")
         .replace(/&/g, "&amp;")
@@ -423,7 +442,7 @@ export function renderAdminUi(): string {
               '</div>' +
               '<div class="session-preview">' + escapeHtml(s.preview) + '</div>' +
               '<div class="session-meta">' +
-                '<span>' + s.messageCount + ' 条消息</span>' +
+                '<span>' + s.messageCount + ' 条' + (s.lastContextTokens ? ' · ctx ' + formatTokens(s.lastContextTokens) : '') + (typeof s.lastCacheHitRate === "number" ? ' · 缓存 ' + formatPct(s.lastCacheHitRate) : '') + '</span>' +
                 '<span>' + escapeHtml(formatTime(s.updatedAt)) + '</span>' +
               '</div>' +
             '</div>'
@@ -457,6 +476,8 @@ export function renderAdminUi(): string {
         CHANNEL_LABEL[detail.channel] || detail.channel,
         detail.model || "",
         detail.messageCount + " 条消息",
+        detail.lastContextTokens ? "最新上下文 " + formatTokens(detail.lastContextTokens) : "",
+        typeof detail.lastCacheHitRate === "number" ? "缓存命中 " + formatPct(detail.lastCacheHitRate) : "",
         "更新于 " + formatTime(detail.updatedAt),
       ].filter(Boolean).join(" · ");
 
@@ -475,11 +496,20 @@ export function renderAdminUi(): string {
               .join("");
             toolsHtml = '<details class="tool-box"><summary>工具调用 (' + m.toolCalls.length + ')</summary>' + items + '</details>';
           }
+          let usageHtml = "";
+          if (m.usage) {
+            const hit = typeof m.usage.cacheHitRate === "number" ? " (" + formatPct(m.usage.cacheHitRate) + ")" : "";
+            usageHtml =
+              '<span class="usage-tag">ctx ' + formatTokens(m.usage.contextTokens) +
+              " · cache读 " + formatTokens(m.usage.cacheReadTokens) + hit +
+              (m.usage.cacheWriteTokens > 0 ? " · cache写 " + formatTokens(m.usage.cacheWriteTokens) : "") +
+              " · out " + formatTokens(m.usage.outputTokens) + "</span>";
+          }
           return (
             '<div class="msg ' + escapeHtml(m.role) + '">' +
               textHtml +
               toolsHtml +
-              '<div class="msg-time">' + escapeHtml(m.role === "user" ? "用户" : "助手") + " · " + escapeHtml(formatTime(m.timestamp)) + '</div>' +
+              '<div class="msg-time"><span>' + escapeHtml(m.role === "user" ? "用户" : "助手") + " · " + escapeHtml(formatTime(m.timestamp)) + '</span>' + usageHtml + '</div>' +
             '</div>'
           );
         })

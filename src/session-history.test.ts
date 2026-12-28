@@ -59,6 +59,7 @@ describe("SessionHistoryReader", () => {
         timestamp: "2026-12-25T08:00:05.000Z",
         message: {
           role: "assistant",
+          usage: { input: 200, cacheRead: 1800, cacheWrite: 0, output: 50 },
           content: [
             { type: "thinking", thinking: "internal reasoning" },
             { type: "toolCall", name: "ask_code_assistant", arguments: { question: "副本配置" } },
@@ -124,6 +125,7 @@ describe("SessionHistoryReader", () => {
           id: "msg_2",
           model: "pika/deepseek-v4.1-flash",
           role: "assistant",
+          usage: { input_tokens: 1000, cache_read_input_tokens: 9000, cache_creation_input_tokens: 0, output_tokens: 120 },
           content: [{ type: "text", text: "开启接口在 src/club.php 的 openBoss 方法。" }],
         },
       }),
@@ -143,12 +145,16 @@ describe("SessionHistoryReader", () => {
     expect(all.sessions[0]?.sessionId).toBe("code-assistant-1798427658349");
     expect(all.sessions[0]?.channel).toBe("task");
     expect(all.sessions[0]?.messageCount).toBe(3);
+    expect(all.sessions[0]?.lastContextTokens).toBe(10000);
+    expect(all.sessions[0]?.lastCacheHitRate).toBe(0.9);
 
     expect(all.sessions[1]?.source).toBe("pi");
     expect(all.sessions[1]?.sessionId).toBe("dingtalk-c2c-1001");
     expect(all.sessions[1]?.channel).toBe("dingtalk");
     expect(all.sessions[1]?.model).toBe("pika/deepseek-v4-flash");
     expect(all.sessions[1]?.messageCount).toBe(2);
+    expect(all.sessions[1]?.lastContextTokens).toBe(2000);
+    expect(all.sessions[1]?.lastCacheHitRate).toBe(0.9);
 
     // Filter by source & keyword
     expect(reader.listSessions({ source: "pi" }).total).toBe(1);
