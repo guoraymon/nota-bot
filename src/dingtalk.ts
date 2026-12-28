@@ -320,9 +320,12 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     const robotCode = data.robotCode ?? options.clientId;
     const rawContent = parsed.text || "请查看这张图片并回复我。";
     const senderName = data.senderNick ?? userId;
-    const safeGroupId = data.conversationId?.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const sessionId = isGroup ? `dingtalk-group-${safeGroupId}` : `dingtalk-c2c-${userId}`;
-    const prompt = isGroup ? `[群成员 ${senderName}]: ${rawContent}` : rawContent;
+    const safeGroupId = data.conversationId
+      ?.replace(/[^a-zA-Z0-9_-]/g, "_")
+      .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
+    const sessionId = isGroup ? `dingtalk-group-${safeGroupId || "default"}` : `dingtalk-c2c-${userId}`;
+    const isCommand = rawContent === "/reset" || rawContent === "/new";
+    const prompt = isGroup && !isCommand ? `[群成员 ${senderName}]: ${rawContent}` : rawContent;
     const atUserId = isGroup ? data.senderStaffId : undefined;
     const logScope = isGroup
       ? `[DingTalk Group ${data.conversationTitle ?? safeGroupId}]`
