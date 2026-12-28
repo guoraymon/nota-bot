@@ -33,6 +33,7 @@ stickers/*
 !stickers/.gitkeep
 .pi/
 .claude/
+.memory/
 
 # caches
 .eslintcache
