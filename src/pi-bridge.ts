@@ -195,7 +195,11 @@ export class PiBridge implements AgentBridge {
     } else if (this.noTools) {
       args.push("--no-tools", "--no-mcp");
     }
-    args.push("--", prompt);
+    args.push("--");
+    for (const imgPath of options.images ?? []) {
+      args.push(`@${imgPath}`);
+    }
+    args.push(prompt);
 
     const env = this.mcpServer
       ? { ...process.env, [MCP_TOKEN_ENV_VAR]: this.mcpServer.token }

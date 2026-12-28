@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { AgentAskOptions, AgentBridge } from "./agent-bridge";
 import type { SafetyGuard } from "./safety";
 
@@ -241,11 +241,21 @@ export class ClaudeBridge implements AgentBridge {
       args.push("--allowedTools", this.allowedTools.join(","));
     }
 
-    for (const dir of this.allowedPaths) {
+    const extraDirs = new Set(this.allowedPaths);
+    const images = (options.images ?? []).map((p) => resolve(p));
+    for (const imgPath of images) {
+      extraDirs.add(dirname(imgPath));
+    }
+    for (const dir of extraDirs) {
       args.push("--add-dir", dir);
     }
 
-    args.push("--", prompt);
+    const effectivePrompt =
+      images.length > 0
+        ? `[用户附带了以下图片，请使用 Read 工具查看后再回答：\n${images.map((p) => `- ${p}`).join("\n")}\n]\n\n${prompt}`
+        : prompt;
+
+    args.push("--", effectivePrompt);
 
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: this.cwd,
