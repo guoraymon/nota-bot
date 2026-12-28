@@ -1,3 +1,4 @@
+import { renderAdminUi } from "./admin-ui";
 import type { HistoryChannel, HistorySource, SessionHistoryReader } from "./session-history";
 
 export interface AdminServerOptions {
@@ -21,20 +22,6 @@ function jsonResponse(data: unknown, status = 200): Response {
   });
 }
 
-function defaultPlaceholderUi(): string {
-  return `<!doctype html>
-<html lang="zh-CN">
-<head>
-  <meta charset="utf-8" />
-  <title>nota-bot 管理后台</title>
-</head>
-<body>
-  <h1>nota-bot 管理后台 API 已就绪</h1>
-  <p>可用接口：<code>/api/stats</code>、<code>/api/sessions</code>、<code>/api/sessions/:source/:id</code></p>
-</body>
-</html>`;
-}
-
 export class AdminServer {
   private readonly reader: SessionHistoryReader;
   private readonly host: string;
@@ -48,7 +35,7 @@ export class AdminServer {
     this.host = options.host || "127.0.0.1";
     this.port = options.port ?? 3789;
     this.token = (options.token ?? "").trim();
-    this.renderUi = options.renderUi ?? defaultPlaceholderUi;
+    this.renderUi = options.renderUi ?? renderAdminUi;
   }
 
   start(): { url: string; port: number } {

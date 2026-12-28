@@ -1,0 +1,530 @@
+export function renderAdminUi(): string {
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>nota-bot 对话历史管理后台</title>
+  <style>
+    :root {
+      --bg: #f5f7fb;
+      --panel: #ffffff;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #6b7280;
+      --accent: #2563eb;
+      --accent-soft: #eff6ff;
+      --user-bg: #2563eb;
+      --user-text: #ffffff;
+      --assistant-bg: #f3f4f6;
+      --pi-bg: #dcfce7;
+      --pi-text: #166534;
+      --claude-bg: #fef3c7;
+      --claude-text: #92400e;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-shrink: 0;
+    }
+    .brand { font-size: 16px; font-weight: 600; display: flex; align-items: center; gap: 10px; }
+    .stats { display: flex; gap: 10px; flex-wrap: wrap; font-size: 12px; color: var(--muted); }
+    .stat-pill {
+      background: var(--bg);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 4px 10px;
+    }
+    .stat-pill b { color: var(--text); }
+    .actions { display: flex; gap: 8px; }
+    button {
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--text);
+      border-radius: 6px;
+      padding: 6px 12px;
+      font-size: 13px;
+      cursor: pointer;
+    }
+    button:hover { background: var(--bg); }
+    button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+    button.primary:hover { opacity: 0.92; }
+
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 360px 1fr;
+      min-height: 0;
+    }
+    .sidebar {
+      background: var(--panel);
+      border-right: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+    }
+    .filters {
+      padding: 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .filter-row { display: flex; gap: 8px; }
+    input, select {
+      width: 100%;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 7px 10px;
+      font-size: 13px;
+      background: #fff;
+      color: var(--text);
+    }
+    .session-list {
+      flex: 1;
+      overflow-y: auto;
+      padding: 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .session-item {
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      cursor: pointer;
+      background: #fff;
+      transition: border-color 0.12s, background 0.12s;
+    }
+    .session-item:hover { background: #fafafa; }
+    .session-item.active { border-color: var(--accent); background: var(--accent-soft); }
+    .session-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      margin-bottom: 4px;
+    }
+    .session-id {
+      font-size: 13px;
+      font-weight: 600;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .badges { display: flex; gap: 4px; flex-shrink: 0; }
+    .badge {
+      font-size: 11px;
+      padding: 1px 6px;
+      border-radius: 4px;
+      font-weight: 500;
+    }
+    .badge.pi { background: var(--pi-bg); color: var(--pi-text); }
+    .badge.claude { background: var(--claude-bg); color: var(--claude-text); }
+    .badge.channel { background: #e5e7eb; color: #374151; }
+    .session-preview {
+      font-size: 12px;
+      color: var(--muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      margin-bottom: 4px;
+    }
+    .session-meta {
+      display: flex;
+      justify-content: space-between;
+      font-size: 11px;
+      color: var(--muted);
+    }
+
+    .detail {
+      display: flex;
+      flex-direction: column;
+      min-height: 0;
+      background: var(--bg);
+    }
+    .detail-header {
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 12px;
+      flex-shrink: 0;
+    }
+    .detail-title { font-size: 15px; font-weight: 600; }
+    .detail-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+    .messages {
+      flex: 1;
+      overflow-y: auto;
+      padding: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+    }
+    .msg {
+      max-width: 82%;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+    .msg.user { align-self: flex-end; align-items: flex-end; }
+    .msg.assistant { align-self: flex-start; align-items: flex-start; }
+    .bubble {
+      padding: 10px 14px;
+      border-radius: 12px;
+      font-size: 14px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .msg.user .bubble { background: var(--user-bg); color: var(--user-text); border-bottom-right-radius: 4px; }
+    .msg.assistant .bubble {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      color: var(--text);
+      border-bottom-left-radius: 4px;
+    }
+    .msg-time { font-size: 11px; color: var(--muted); padding: 0 4px; }
+    details.tool-box {
+      margin-top: 6px;
+      background: #f9fafb;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 6px 10px;
+      font-size: 12px;
+      max-width: 100%;
+    }
+    details.tool-box summary { cursor: pointer; color: #374151; font-weight: 500; }
+    .tool-item {
+      margin-top: 6px;
+      padding-top: 6px;
+      border-top: 1px dashed var(--border);
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-all;
+      color: #4b5563;
+    }
+    .empty {
+      margin: auto;
+      text-align: center;
+      color: var(--muted);
+      font-size: 14px;
+      padding: 40px 20px;
+    }
+
+    .modal-backdrop {
+      position: fixed;
+      inset: 0;
+      background: rgba(17, 24, 39, 0.45);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      z-index: 50;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal {
+      background: #fff;
+      border-radius: 10px;
+      padding: 20px;
+      width: 360px;
+      box-shadow: 0 10px 30px rgba(0, 0, 0, 0.15);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal h3 { margin: 0; font-size: 16px; }
+    .modal p { margin: 0; font-size: 13px; color: var(--muted); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; }
+
+    @media (max-width: 820px) {
+      main { grid-template-columns: 1fr; }
+      .sidebar { max-height: 40vh; border-right: none; border-bottom: 1px solid var(--border); }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span>nota-bot 对话历史</span>
+      <div class="stats" id="statsBar"></div>
+    </div>
+    <div class="actions">
+      <button id="tokenBtn" title="配置访问口令">Token</button>
+      <button class="primary" id="refreshBtn">刷新</button>
+    </div>
+  </header>
+
+  <main>
+    <aside class="sidebar">
+      <div class="filters">
+        <input id="searchInput" type="search" placeholder="搜索会话 ID 或消息内容..." />
+        <div class="filter-row">
+          <select id="sourceSelect">
+            <option value="">全部来源</option>
+            <option value="pi">Pi</option>
+            <option value="claude">Claude</option>
+          </select>
+          <select id="channelSelect">
+            <option value="">全部渠道</option>
+            <option value="dingtalk">钉钉</option>
+            <option value="qq">QQ</option>
+            <option value="task">后台任务</option>
+            <option value="other">其他</option>
+          </select>
+        </div>
+      </div>
+      <div class="session-list" id="sessionList">
+        <div class="empty">加载中...</div>
+      </div>
+    </aside>
+
+    <section class="detail">
+      <div class="detail-header" id="detailHeader" style="display:none">
+        <div>
+          <div class="detail-title" id="detailTitle"></div>
+          <div class="detail-sub" id="detailSub"></div>
+        </div>
+        <button id="reloadDetailBtn">刷新当前会话</button>
+      </div>
+      <div class="messages" id="messagesPane">
+        <div class="empty">请从左侧选择一个会话查看对话历史</div>
+      </div>
+    </section>
+  </main>
+
+  <div class="modal-backdrop" id="tokenModal">
+    <div class="modal">
+      <h3>需要访问口令</h3>
+      <p>当前管理后台已开启 Token 鉴权，请输入配置中的 admin.token。</p>
+      <input id="tokenInput" type="password" placeholder="输入 Token" />
+      <div class="modal-actions">
+        <button id="cancelTokenBtn">取消</button>
+        <button class="primary" id="saveTokenBtn">保存并加载</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TOKEN_KEY = "nota_bot_admin_token";
+    const CHANNEL_LABEL = { dingtalk: "钉钉", qq: "QQ", task: "后台任务", other: "其他" };
+
+    let activeSession = null;
+    let searchTimer = null;
+
+    const $ = (id) => document.getElementById(id);
+
+    function getToken() {
+      return localStorage.getItem(TOKEN_KEY) || "";
+    }
+
+    function openTokenModal() {
+      $("tokenInput").value = getToken();
+      $("tokenModal").classList.add("open");
+      $("tokenInput").focus();
+    }
+
+    function closeTokenModal() {
+      $("tokenModal").classList.remove("open");
+    }
+
+    async function apiFetch(path) {
+      const token = getToken();
+      const headers = token ? { Authorization: "Bearer " + token } : {};
+      const res = await fetch(path, { headers });
+      if (res.status === 401) {
+        openTokenModal();
+        throw new Error("Unauthorized");
+      }
+      if (!res.ok) {
+        throw new Error("HTTP " + res.status);
+      }
+      return res.json();
+    }
+
+    function formatTime(iso) {
+      if (!iso) return "";
+      const d = new Date(iso);
+      if (Number.isNaN(d.getTime())) return iso;
+      return d.toLocaleString("zh-CN", {
+        month: "2-digit",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+      });
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    async function loadStats() {
+      const stats = await apiFetch("/api/stats");
+      $("statsBar").innerHTML = [
+        '<span class="stat-pill">总计 <b>' + stats.totalSessions + '</b></span>',
+        '<span class="stat-pill">Pi <b>' + stats.bySource.pi + '</b></span>',
+        '<span class="stat-pill">Claude <b>' + stats.bySource.claude + '</b></span>',
+        '<span class="stat-pill">钉钉 <b>' + stats.byChannel.dingtalk + '</b></span>',
+        '<span class="stat-pill">QQ <b>' + stats.byChannel.qq + '</b></span>',
+      ].join("");
+    }
+
+    async function loadSessions() {
+      const params = new URLSearchParams();
+      const source = $("sourceSelect").value;
+      const channel = $("channelSelect").value;
+      const q = $("searchInput").value.trim();
+      if (source) params.set("source", source);
+      if (channel) params.set("channel", channel);
+      if (q) params.set("q", q);
+      params.set("limit", "100");
+
+      const data = await apiFetch("/api/sessions?" + params.toString());
+      const listEl = $("sessionList");
+      if (!data.sessions || data.sessions.length === 0) {
+        listEl.innerHTML = '<div class="empty">没有匹配的会话记录</div>';
+        return;
+      }
+
+      listEl.innerHTML = data.sessions
+        .map((s) => {
+          const isActive = activeSession && activeSession.source === s.source && activeSession.id === s.id;
+          return (
+            '<div class="session-item' + (isActive ? " active" : "") + '" data-source="' + escapeHtml(s.source) + '" data-id="' + escapeHtml(s.id) + '">' +
+              '<div class="session-top">' +
+                '<div class="session-id" title="' + escapeHtml(s.sessionId) + '">' + escapeHtml(s.sessionId) + '</div>' +
+                '<div class="badges">' +
+                  '<span class="badge ' + escapeHtml(s.source) + '">' + escapeHtml(s.source) + '</span>' +
+                  '<span class="badge channel">' + escapeHtml(CHANNEL_LABEL[s.channel] || s.channel) + '</span>' +
+                '</div>' +
+              '</div>' +
+              '<div class="session-preview">' + escapeHtml(s.preview) + '</div>' +
+              '<div class="session-meta">' +
+                '<span>' + s.messageCount + ' 条消息</span>' +
+                '<span>' + escapeHtml(formatTime(s.updatedAt)) + '</span>' +
+              '</div>' +
+            '</div>'
+          );
+        })
+        .join("");
+
+      listEl.querySelectorAll(".session-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          const source = el.getAttribute("data-source");
+          const id = el.getAttribute("data-id");
+          selectSession(source, id);
+        });
+      });
+    }
+
+    async function selectSession(source, id) {
+      activeSession = { source, id };
+      document.querySelectorAll(".session-item").forEach((el) => {
+        const match = el.getAttribute("data-source") === source && el.getAttribute("data-id") === id;
+        el.classList.toggle("active", match);
+      });
+
+      $("messagesPane").innerHTML = '<div class="empty">正在加载对话...</div>';
+      const detail = await apiFetch("/api/sessions/" + encodeURIComponent(source) + "/" + encodeURIComponent(id));
+
+      $("detailHeader").style.display = "flex";
+      $("detailTitle").textContent = detail.sessionId;
+      $("detailSub").textContent = [
+        detail.source.toUpperCase(),
+        CHANNEL_LABEL[detail.channel] || detail.channel,
+        detail.model || "",
+        detail.messageCount + " 条消息",
+        "更新于 " + formatTime(detail.updatedAt),
+      ].filter(Boolean).join(" · ");
+
+      if (!detail.messages || detail.messages.length === 0) {
+        $("messagesPane").innerHTML = '<div class="empty">该会话暂无可展示的消息</div>';
+        return;
+      }
+
+      $("messagesPane").innerHTML = detail.messages
+        .map((m) => {
+          const textHtml = m.text ? '<div class="bubble">' + escapeHtml(m.text) + '</div>' : "";
+          let toolsHtml = "";
+          if (m.toolCalls && m.toolCalls.length > 0) {
+            const items = m.toolCalls
+              .map((t) => '<div class="tool-item"><b>' + escapeHtml(t.name) + '</b>' + (t.inputPreview ? "\\n" + escapeHtml(t.inputPreview) : "") + '</div>')
+              .join("");
+            toolsHtml = '<details class="tool-box"><summary>工具调用 (' + m.toolCalls.length + ')</summary>' + items + '</details>';
+          }
+          return (
+            '<div class="msg ' + escapeHtml(m.role) + '">' +
+              textHtml +
+              toolsHtml +
+              '<div class="msg-time">' + escapeHtml(m.role === "user" ? "用户" : "助手") + " · " + escapeHtml(formatTime(m.timestamp)) + '</div>' +
+            '</div>'
+          );
+        })
+        .join("");
+
+      $("messagesPane").scrollTop = $("messagesPane").scrollHeight;
+    }
+
+    async function refreshAll() {
+      try {
+        await Promise.all([loadStats(), loadSessions()]);
+        if (activeSession) {
+          await selectSession(activeSession.source, activeSession.id);
+        }
+      } catch (err) {
+        if (err && err.message !== "Unauthorized") {
+          console.error(err);
+        }
+      }
+    }
+
+    $("refreshBtn").addEventListener("click", refreshAll);
+    $("reloadDetailBtn").addEventListener("click", () => {
+      if (activeSession) selectSession(activeSession.source, activeSession.id);
+    });
+    $("sourceSelect").addEventListener("change", loadSessions);
+    $("channelSelect").addEventListener("change", loadSessions);
+    $("searchInput").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(loadSessions, 200);
+    });
+
+    $("tokenBtn").addEventListener("click", openTokenModal);
+    $("cancelTokenBtn").addEventListener("click", closeTokenModal);
+    $("saveTokenBtn").addEventListener("click", () => {
+      localStorage.setItem(TOKEN_KEY, $("tokenInput").value.trim());
+      closeTokenModal();
+      refreshAll();
+    });
+    $("tokenInput").addEventListener("keydown", (e) => {
+      if (e.key === "Enter") $("saveTokenBtn").click();
+    });
+
+    refreshAll();
+  </script>
+</body>
+</html>`;
+}
