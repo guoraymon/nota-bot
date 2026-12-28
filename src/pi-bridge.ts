@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { AgentAskOptions, AgentBridge } from "./agent-bridge";
@@ -27,6 +28,7 @@ export interface PiBridgeOptions {
 export type PiAskOptions = AgentAskOptions;
 
 const MCP_TOKEN_ENV_VAR = "NOTA_MCP_TOKEN";
+const VISION_CACHE_MAX_ENTRIES = 500;
 
 const DEFAULT_VISION_PROMPT = [
   "请客观、简洁地描述图片中的关键内容。",
@@ -49,6 +51,7 @@ export class PiBridge implements AgentBridge {
   private readonly guardrailPromptFile?: string;
   private readonly queues = new Map<string, Promise<unknown>>();
   private readonly sessionEpochs = new Map<string, number>();
+  private readonly visionCache = new Map<string, string>();
 
   constructor(options: PiBridgeOptions = {}) {
     this.bin = options.bin ?? Bun.which("pi") ?? "pi";
@@ -73,10 +76,51 @@ export class PiBridge implements AgentBridge {
       this.guardrailPromptFile = this.writePromptFile("guardrail-prompt.md", this.safety.guardrailPrompt);
     }
     this.loadSessionEpochs();
+    this.loadVisionCache();
   }
 
   private get sessionEpochsPath(): string {
     return join(this.cwd, ".pi", "sessions.json");
+  }
+
+  private get visionCachePath(): string {
+    return join(this.cwd, ".pi", "vision-cache.json");
+  }
+
+  private loadVisionCache(): void {
+    const filePath = this.visionCachePath;
+    if (!existsSync(filePath)) return;
+    try {
+      const data = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, string>;
+      for (const [k, v] of Object.entries(data)) {
+        if (typeof v === "string" && v.trim()) {
+          this.visionCache.set(k, v);
+        }
+      }
+    } catch {
+      // ignore corrupted cache file
+    }
+  }
+
+  private saveVisionCache(): void {
+    const piDir = join(this.cwd, ".pi");
+    mkdirSync(piDir, { recursive: true });
+    while (this.visionCache.size > VISION_CACHE_MAX_ENTRIES) {
+      const oldestKey = this.visionCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.visionCache.delete(oldestKey);
+    }
+    writeFileSync(
+      this.visionCachePath,
+      JSON.stringify(Object.fromEntries(this.visionCache), null, 2) + "\n",
+      "utf8"
+    );
+  }
+
+  private hashImages(images: string[]): string {
+    return images
+      .map((imgPath) => createHash("sha256").update(readFileSync(imgPath)).digest("hex"))
+      .join(",");
   }
 
   private loadSessionEpochs(): void {
@@ -169,7 +213,17 @@ export class PiBridge implements AgentBridge {
     return task;
   }
 
-  private async describeImages(images: string[], userPrompt: string): Promise<string> {
+  private async describeImages(images: string[]): Promise<string> {
+    const cacheKey = this.hashImages(images);
+    const cached = this.visionCache.get(cacheKey);
+    if (cached) {
+      // Refresh insertion order for LRU eviction.
+      this.visionCache.delete(cacheKey);
+      this.visionCache.set(cacheKey, cached);
+      console.log(`[PiBridge] vision cache hit (${cacheKey.slice(0, 12)})`);
+      return cached;
+    }
+
     const args = ["-p", "--no-session", "--no-tools", "--no-mcp"];
     if (this.model) {
       args.push("--model", this.model);
@@ -179,14 +233,10 @@ export class PiBridge implements AgentBridge {
       args.push(`@${imgPath}`);
     }
 
-    const visionInput = userPrompt.trim()
-      ? `${DEFAULT_VISION_PROMPT}\n\n用户附带的文字问题（供聚焦重点）：${userPrompt.trim()}`
-      : DEFAULT_VISION_PROMPT;
-
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: this.cwd,
       env: process.env,
-      stdin: new TextEncoder().encode(visionInput),
+      stdin: new TextEncoder().encode(DEFAULT_VISION_PROMPT),
       stdout: "pipe",
       stderr: "pipe",
     });
@@ -216,6 +266,8 @@ export class PiBridge implements AgentBridge {
       if (!summary) {
         throw new Error("pi vision returned empty summary");
       }
+      this.visionCache.set(cacheKey, summary);
+      this.saveVisionCache();
       return summary;
     } finally {
       clearTimeout(timer);
@@ -225,7 +277,7 @@ export class PiBridge implements AgentBridge {
   private async run(sessionId: string, prompt: string, options: PiAskOptions): Promise<string> {
     let effectivePrompt = prompt;
     if (options.images && options.images.length > 0) {
-      const summary = await this.describeImages(options.images, prompt);
+      const summary = await this.describeImages(options.images);
       effectivePrompt = [
         `[用户发送了 ${options.images.length} 张图片，识图摘要如下]`,
         summary,
