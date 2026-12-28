@@ -75,20 +75,22 @@ describe("extractDingTalkInput", () => {
     });
   });
 
-  test("keeps /reset and /new commands clean even when replying", () => {
-    expect(
-      extractDingTalkInput({
-        msgtype: "text",
-        text: {
-          content: "/new",
-          isReplyMsg: true,
-          repliedMsg: {
-            msgType: "text",
-            senderNick: "张三",
-            content: { text: "旧消息" },
+  test("keeps /reset, /new, /cancel, and /stop commands clean even when replying", () => {
+    for (const cmd of ["/new", "/reset", "/cancel", "/stop"]) {
+      expect(
+        extractDingTalkInput({
+          msgtype: "text",
+          text: {
+            content: cmd,
+            isReplyMsg: true,
+            repliedMsg: {
+              msgType: "text",
+              senderNick: "张三",
+              content: { text: "旧消息" },
+            },
           },
-        },
-      })
-    ).toEqual({ text: "/new", downloadCodes: [] });
+        })
+      ).toEqual({ text: cmd, downloadCodes: [] });
+    }
   });
 });

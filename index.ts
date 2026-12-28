@@ -1,7 +1,7 @@
 import { resolve } from "node:path";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import { AdminServer } from "./src/admin-server";
-import type { AgentBridge } from "./src/agent-bridge";
+import { isAbortError, type AgentBridge } from "./src/agent-bridge";
 import { ClaudeBridge } from "./src/claude-bridge";
 import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
@@ -89,6 +89,9 @@ const HYBRID_MAIN_PROMPT = [
   "## 代码助手委派说明",
   "日常闲聊和常识问题直接按角色口吻回复，不要调用工具。",
   "当用户询问项目代码、数值公式、配置、协议或具体实现细节时，调用 `ask_code_assistant` 工具将任务提交给后台代码助手；该工具会立即返回「已受理」，你收到后直接用简短自然的角色口吻先回复用户正在查询中即可（不要编造代码结论）。",
+  "如果用户补充了上下文、修正了问题，或重新询问，请直接重新调用 `ask_code_assistant`（系统会自动中断尚未完成的旧任务并用新条件重查，不要以“之前已经在查了”为由拒绝）。",
+  "如果用户是在上一次代码查询结果的基础上追问或补充细节，调用 `ask_code_assistant` 时可传 `continue: true` 以续接上一次代码助手的上下文。",
+  "如果用户明确要求停止、取消或先不查了，调用 `cancel_code_assistant` 中断当前后台查询。",
   "构造 `question` 时请只提炼与代码逻辑相关的技术条件，保持简短聚焦；不要传入代码助手无法查询的线上账号或个人隐私信息，也不要自行发散追问用户未要求的额外细节。",
   "后台查完后系统会把结果交给你整理转述；你没有直接读写本地文件或执行命令的能力，如果用户要求修改代码或执行命令，请礼貌拒绝。",
 ].join("\n");
@@ -122,6 +125,28 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     workspacePrompt: HYBRID_SUBTASK_PROMPT,
   });
 
+  interface SessionTaskState {
+    active?: {
+      taskId: string;
+      controller: AbortController;
+    };
+    lastTaskSessionId?: string;
+  }
+
+  const sessionTasks = new Map<string, SessionTaskState>();
+
+  const cancelSessionTask = (sessionId: string): boolean => {
+    const state = sessionTasks.get(sessionId);
+    if (!state?.active) {
+      return false;
+    }
+    const { taskId, controller } = state.active;
+    state.active = undefined;
+    controller.abort();
+    console.log(`[TaskAgent] cancelled background task ${taskId} for ${sessionId}`);
+    return true;
+  };
+
   let activeTurn:
     | {
         sessionId: string;
@@ -134,13 +159,17 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     {
       name: "ask_code_assistant",
       description:
-        "Submit a project codebase, game formula, config, or protocol lookup to the background read-only code research assistant. Returns immediately while the assistant works in the background.",
+        "Submit a project codebase, game formula, config, or protocol lookup to the background read-only code research assistant. Automatically cancels any still-running background task in the same chat session. Set continue=true to resume the previous completed code-assistant session with follow-up context.",
       inputSchema: {
         type: "object",
         properties: {
           question: {
             type: "string",
-            description: "Clear, self-contained question to investigate in the project codebase.",
+            description: "Clear, self-contained question (or follow-up details when continue=true) to investigate in the project codebase.",
+          },
+          continue: {
+            type: "boolean",
+            description: "If true, resume the previous completed code-assistant session for this chat instead of starting fresh.",
           },
         },
         required: ["question"],
@@ -151,16 +180,45 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
         if (!question) {
           throw new Error("question must not be empty");
         }
+        const shouldContinue = args.continue === true;
         const turn = activeTurn;
-        const taskId = `code-assistant-${Date.now()}`;
-        console.log(`[TaskAgent] started background task ${taskId} for ${turn?.sessionId ?? "unknown"}`);
+        const chatSessionId = turn?.sessionId ?? "unknown";
+
+        let state = sessionTasks.get(chatSessionId);
+        if (!state) {
+          state = {};
+          sessionTasks.set(chatSessionId, state);
+        }
+
+        const cancelledPrevious = cancelSessionTask(chatSessionId);
+        const taskSessionId =
+          shouldContinue && state.lastTaskSessionId
+            ? state.lastTaskSessionId
+            : `code-assistant-${Date.now()}`;
+        const controller = new AbortController();
+        const activeEntry = { taskId: taskSessionId, controller };
+        state.active = activeEntry;
+
+        console.log(
+          `[TaskAgent] started background task ${taskSessionId} for ${chatSessionId}${
+            shouldContinue && state.lastTaskSessionId ? " (resumed)" : ""
+          }${cancelledPrevious ? " (replaced previous)" : ""}`
+        );
 
         // Run Claude in the background so pi's MCP call never hits the 60s tool timeout.
         void claude
-          .ask(taskId, question)
+          .ask(taskSessionId, question, { signal: controller.signal })
           .then(async (findings) => {
+            if (state.active === activeEntry) {
+              state.active = undefined;
+            }
+            if (controller.signal.aborted) {
+              return;
+            }
+            state.lastTaskSessionId = taskSessionId;
+
             if (!turn?.onProgress) {
-              console.warn(`[TaskAgent] ${taskId} finished, but no onProgress callback to deliver result.`);
+              console.warn(`[TaskAgent] ${taskSessionId} finished, but no onProgress callback to deliver result.`);
               return;
             }
             const synthesisPrompt = [
@@ -174,17 +232,40 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
             await turn.onProgress(finalReply);
           })
           .catch(async (err) => {
-            console.error(`[TaskAgent] background task ${taskId} failed:`, err);
+            if (state.active === activeEntry) {
+              state.active = undefined;
+            }
+            if (isAbortError(err) || controller.signal.aborted) {
+              return;
+            }
+            console.error(`[TaskAgent] background task ${taskSessionId} failed:`, err);
             if (turn?.onProgress) {
               try {
                 await turn.onProgress("抱歉，刚才后台查代码时出了点状况，稍后再试一下吧。");
               } catch (notifyErr) {
-                console.error(`[TaskAgent] failed to notify error for ${taskId}:`, notifyErr);
+                console.error(`[TaskAgent] failed to notify error for ${taskSessionId}:`, notifyErr);
               }
             }
           });
 
-        return "已受理：后台代码助手已开始查阅，查完后会自动推送给你整理回复。请先用简短自然的角色口吻告知用户正在查询中。";
+        const prefix = cancelledPrevious ? "已中断上一个未完成的查询并重新受理" : "已受理";
+        return `${prefix}：后台代码助手已开始查阅，查完后会自动推送给你整理回复。请先用简短自然的角色口吻告知用户正在查询中。`;
+      },
+    },
+    {
+      name: "cancel_code_assistant",
+      description: "Cancel the currently running background code research task for this chat session.",
+      inputSchema: {
+        type: "object",
+        properties: {},
+        additionalProperties: false,
+      },
+      handler: () => {
+        const chatSessionId = activeTurn?.sessionId ?? "unknown";
+        const cancelled = cancelSessionTask(chatSessionId);
+        return cancelled
+          ? "已中断当前正在运行的后台代码查询任务。请简短告知用户已停止。"
+          : "当前没有正在运行的后台代码查询任务。";
       },
     },
   ]);
@@ -207,6 +288,16 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
 
   agent = {
     async ask(sessionId, prompt, options) {
+      const trimmed = prompt.trim();
+      if (trimmed === "/cancel" || trimmed === "/stop") {
+        const cancelled = cancelSessionTask(sessionId);
+        return cancelled ? "已中断当前后台查询任务。" : "当前没有正在运行的后台查询任务。";
+      }
+      if (trimmed === "/reset" || trimmed === "/new") {
+        cancelSessionTask(sessionId);
+        sessionTasks.delete(sessionId);
+      }
+
       const turn = {
         sessionId,
         systemPromptFile: options?.systemPromptFile,

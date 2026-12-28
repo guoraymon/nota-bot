@@ -238,11 +238,13 @@ function extractRepliedMessage(replied: DingTalkRepliedMsg): { quoteBlock: strin
   return { quoteBlock, downloadCodes };
 }
 
+const PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
+
 export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
   if (data.msgtype === "text") {
     const text = data.text?.content?.trim() ?? "";
     if (!text) return undefined;
-    if (text === "/reset" || text === "/new") {
+    if (PASSTHROUGH_COMMANDS.has(text)) {
       return { text, downloadCodes: [] };
     }
     if (data.text?.isReplyMsg && data.text.repliedMsg) {
@@ -387,7 +389,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
       ?.replace(/[^a-zA-Z0-9_-]/g, "_")
       .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
     const sessionId = isGroup ? `dingtalk-group-${safeGroupId || "default"}` : `dingtalk-c2c-${userId}`;
-    const isCommand = rawContent === "/reset" || rawContent === "/new";
+    const isCommand = PASSTHROUGH_COMMANDS.has(rawContent);
     const prompt = isGroup && !isCommand ? `[群成员 ${senderName}]: ${rawContent}` : rawContent;
     const atUserId = isGroup ? data.senderStaffId : undefined;
     const logScope = isGroup
