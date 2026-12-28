@@ -24,7 +24,16 @@ interface SessionEntry {
   initialized: boolean;
 }
 
-const DEFAULT_ALLOWED_TOOLS = ["Read", "Grep", "Glob"] as const;
+const DEFAULT_ALLOWED_TOOLS = [
+  "Read",
+  "Grep",
+  "Glob",
+  "Bash(git status:*)",
+  "Bash(git log:*)",
+  "Bash(git diff:*)",
+  "Bash(git show:*)",
+  "Bash(git branch:*)",
+] as const;
 
 const DEFAULT_DENY_PATH_PATTERNS = [
   ".env",
@@ -141,9 +150,13 @@ export class ClaudeBridge implements AgentBridge {
       `Read(${pattern})`,
       `Grep(${pattern})`,
     ]);
+    const hasScopedBash = this.allowedTools.some((tool) => tool.startsWith("Bash("));
+    const denyTools = hasScopedBash
+      ? DEFAULT_DENY_TOOLS.filter((tool) => tool !== "Bash")
+      : [...DEFAULT_DENY_TOOLS];
     const settings = {
       permissions: {
-        deny: [...DEFAULT_DENY_TOOLS, ...readToolRules],
+        deny: [...denyTools, ...readToolRules],
       },
     };
     writeFileSync(

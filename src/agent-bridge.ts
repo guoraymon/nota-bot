@@ -9,11 +9,19 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof TaskAbortedError || (err instanceof Error && err.name === "AbortError");
 }
 
+export interface AgentActorContext {
+  channel: "qq" | "dingtalk" | "other";
+  isGroup: boolean;
+  userId?: string;
+  isOwner?: boolean;
+}
+
 export interface AgentAskOptions {
   systemPromptFile?: string;
   onProgress?: (text: string) => void | Promise<void>;
   images?: string[];
   signal?: AbortSignal;
+  actor?: AgentActorContext;
 }
 
 export interface AgentBridge {

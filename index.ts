@@ -5,8 +5,10 @@ import { isAbortError, type AgentBridge } from "./src/agent-bridge";
 import { ClaudeBridge } from "./src/claude-bridge";
 import { loadConfig, type ChannelConfig } from "./src/config";
 import { startDingTalkBot } from "./src/dingtalk";
-import { HostToolServer } from "./src/mcp/host-tool-server";
+import { HostToolServer, type McpToolDefinition } from "./src/mcp/host-tool-server";
 import { ScopedFsGuard } from "./src/mcp/scoped-fs";
+import { MemoryStore } from "./src/memory/store";
+import { createMemoryTools, inferMemoryContext, type MemoryTurnContext } from "./src/memory/tools";
 import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 import { SafetyGuard } from "./src/safety";
@@ -56,6 +58,11 @@ const joinPrompts = (...parts: Array<string | undefined>): string | undefined =>
 
 const stoppers: Array<() => void | Promise<void>> = [];
 
+const memoryStore = new MemoryStore();
+stoppers.push(() => memoryStore.close());
+let activeMemoryContext: MemoryTurnContext | undefined;
+const memoryTools = createMemoryTools(memoryStore, () => activeMemoryContext);
+
 if (config.admin?.enabled) {
   const historyReader = new SessionHistoryReader({
     piCwd: config.pi?.cwd || process.env.PI_CWD,
@@ -81,8 +88,8 @@ const PI_TOOL_BOUNDARY_PROMPT = [
 
 const CLAUDE_TOOL_BOUNDARY_PROMPT = [
   "## 只读代码查阅工具说明",
-  "你只能使用只读工具（`Read`、`Grep`、`Glob`）查阅已授权目录中的项目代码。",
-  "你没有终端/命令行工具，也无法修改文件或访问未授权的本地路径；如果工具拒绝访问或用户要求执行命令，请直接用自然语言礼貌拒绝。",
+  "你只能使用只读文件工具（`Read`、`Grep`、`Glob`）以及只读 `git` 命令（`git status`、`git log`、`git diff`、`git show`、`git branch`）查阅已授权目录中的项目代码与提交历史。",
+  "如果工具拒绝访问，或任务超出只读查阅范围（如修改代码、运行脚本/测试、查线上数据或需要多步执行的复杂任务），请直接友好说明当前仅支持只读查阅、无法完成该任务，不要绕道尝试。",
 ].join("\n");
 
 const HYBRID_MAIN_PROMPT = [
@@ -92,15 +99,16 @@ const HYBRID_MAIN_PROMPT = [
   "如果用户补充了上下文、修正了问题，或重新询问，请直接重新调用 `ask_code_assistant`（系统会自动中断尚未完成的旧任务并用新条件重查，不要以“之前已经在查了”为由拒绝）。",
   "如果用户是在上一次代码查询结果的基础上追问或补充细节，调用 `ask_code_assistant` 时可传 `continue: true` 以续接上一次代码助手的上下文。",
   "如果用户明确要求停止、取消或先不查了，调用 `cancel_code_assistant` 中断当前后台查询。",
-  "构造 `question` 时请只提炼与代码逻辑相关的技术条件，保持简短聚焦；不要传入代码助手无法查询的线上账号或个人隐私信息，也不要自行发散追问用户未要求的额外细节。",
-  "后台查完后系统会把结果交给你整理转述；你没有直接读写本地文件或执行命令的能力，如果用户要求修改代码或执行命令，请礼貌拒绝。",
+  "构造 `question` 时请只提炼与代码逻辑相关的技术条件，保持简短聚焦；后台代码助手仅支持只读文件查阅和只读 `git` 查询，无法修改代码或查询线上数据，不要传入线上账号、个人隐私，也不要自行发散附加用户未要求的额外细节。",
+  "后台查完后系统会把结果交给你整理转述；当前助手仅支持只读查阅代码、配置与 git 记录，无法修改代码、执行脚本/命令、操作线上环境或承接复杂开发/运维任务。遇到这类超出能力范围的请求时，请直接用温和自然的角色口吻友好说明做不了（必要时可补充排查思路），不要勉强派给后台尝试。",
 ].join("\n");
 
 const HYBRID_SUBTASK_PROMPT = [
   "## 角色定位",
   "你是一个客观、简洁的只读代码查阅助手，负责根据问题查阅授权目录中的项目代码、配置与协议，并直接返回准确的结论、公式、关键文件名与方法名。",
   "定位到直接回答问题的核心代码与判断分支后即可收束作答，不要为了穷举所有理论边缘情况而无限扩大搜索范围。",
-  "使用 Grep/Glob 搜索时请尽量限定在具体目标项目目录或子目录下，避免对大范围父目录做全量扫描。",
+  "使用 Grep/Glob 搜索时请尽量限定在具体目标项目目录或子目录下，避免对大范围父目录以及 `node_modules`、`.git` 等依赖或元数据目录做全量扫描。",
+  "需要查询仓库提交历史、工作区状态或改动差异时，优先使用只读 `git` 命令（如 `git log`、`git status`、`git diff`、`git show`），不要手动翻查 `.git` 内部文件或遍历大量文件硬凑结论。",
   "不需要寒暄或扮演聊天角色；回答中不要包含本机盘符或完整本地绝对路径，只使用项目内相对路径。",
   "",
   CLAUDE_TOOL_BOUNDARY_PROMPT,
@@ -268,6 +276,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
           : "当前没有正在运行的后台代码查询任务。";
       },
     },
+    ...memoryTools,
   ]);
   const mcpEndpoint = toolServer.start();
   stoppers.push(() => toolServer.stop());
@@ -303,12 +312,17 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
         systemPromptFile: options?.systemPromptFile,
         onProgress: options?.onProgress,
       };
+      const memCtx = inferMemoryContext(sessionId, options?.actor);
       activeTurn = turn;
+      activeMemoryContext = memCtx;
       try {
         return await piMain.ask(sessionId, prompt, options);
       } finally {
         if (activeTurn === turn) {
           activeTurn = undefined;
+        }
+        if (activeMemoryContext === memCtx) {
+          activeMemoryContext = undefined;
         }
       }
     },
@@ -334,18 +348,19 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   });
   console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
 } else {
-  let mcpEndpoint: { url: string; token: string } | undefined;
+  const tools: McpToolDefinition[] = [...memoryTools];
   let workspacePrompt: string | undefined;
   if (config.allowedPaths && config.allowedPaths.length > 0) {
     const fsGuard = new ScopedFsGuard(config.allowedPaths);
-    const toolServer = new HostToolServer(fsGuard.createTools());
-    mcpEndpoint = toolServer.start();
-    stoppers.push(() => toolServer.stop());
+    tools.push(...fsGuard.createTools());
     workspacePrompt = PI_TOOL_BOUNDARY_PROMPT;
-    console.log(`Scoped read-only MCP started at ${mcpEndpoint.url} (${config.allowedPaths.length} allowed path(s))`);
   }
+  const toolServer = new HostToolServer(tools);
+  const mcpEndpoint = toolServer.start();
+  stoppers.push(() => toolServer.stop());
+  console.log(`Host MCP started at ${mcpEndpoint.url} (${tools.length} tool(s))`);
 
-  agent = new PiBridge({
+  const piMain = new PiBridge({
     bin: config.pi?.bin || process.env.PI_BIN,
     cwd: config.pi?.cwd || process.env.PI_CWD,
     model: config.pi?.model || process.env.PI_MODEL,
@@ -359,6 +374,19 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     mcpServer: mcpEndpoint,
     workspacePrompt: joinPrompts(workspacePrompt, stickerPrompt),
   });
+  agent = {
+    async ask(sessionId, prompt, options) {
+      const memCtx = inferMemoryContext(sessionId, options?.actor);
+      activeMemoryContext = memCtx;
+      try {
+        return await piMain.ask(sessionId, prompt, options);
+      } finally {
+        if (activeMemoryContext === memCtx) {
+          activeMemoryContext = undefined;
+        }
+      }
+    },
+  };
   console.log("Using PiBridge");
 }
 
@@ -391,6 +419,11 @@ async function startQQChannel(
         systemPromptFile,
         onProgress: async (text) => {
           await bot.sendText(msg.replyTarget, text);
+        },
+        actor: {
+          channel: "qq",
+          isGroup: false,
+          userId: msg.author.id,
         },
       });
       await bot.sendText(msg.replyTarget, reply);

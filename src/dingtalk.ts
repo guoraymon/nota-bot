@@ -431,6 +431,11 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
         systemPromptFile: options.systemPromptFile,
         onProgress: sendReply,
         images: downloadedImages.length > 0 ? downloadedImages : undefined,
+        actor: {
+          channel: "dingtalk",
+          isGroup,
+          userId,
+        },
       });
       await sendReply(reply);
     } catch (err) {
