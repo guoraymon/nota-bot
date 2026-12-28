@@ -57,9 +57,9 @@ const CLAUDE_TOOL_BOUNDARY_PROMPT = [
 const HYBRID_MAIN_PROMPT = [
   "## 代码助手委派说明",
   "日常闲聊和常识问题直接按角色口吻回复，不要调用工具。",
-  "当用户询问项目代码、数值公式、配置、协议或具体实现细节时，调用 `ask_code_assistant` 工具查证客观事实；调用时请同时传入简短、符合你角色口吻的 `ackMessage`（例如告知对方正在去查），系统会先发给用户。",
-  "拿到工具结果后再用你的角色口吻简洁自然地转述给用户（不要暴露本机盘符或完整绝对路径）。",
-  "你没有直接读写本地文件或执行命令的能力；如果用户要求修改代码或执行命令，请礼貌拒绝。",
+  "当用户询问项目代码、数值公式、配置、协议或具体实现细节时，调用 `ask_code_assistant` 工具将任务提交给后台代码助手；该工具会立即返回「已受理」，你收到后直接用简短自然的角色口吻先回复用户正在查询中即可（不要编造代码结论）。",
+  "构造 `question` 时请只提炼与代码逻辑相关的技术条件，保持简短聚焦；不要传入代码助手无法查询的线上账号或个人隐私信息，也不要自行发散追问用户未要求的额外细节。",
+  "后台查完后系统会把结果交给你整理转述；你没有直接读写本地文件或执行命令的能力，如果用户要求修改代码或执行命令，请礼貌拒绝。",
 ].join("\n");
 
 const HYBRID_SUBTASK_PROMPT = [
@@ -88,13 +88,19 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     workspacePrompt: HYBRID_SUBTASK_PROMPT,
   });
 
-  let activeOnProgress: ((text: string) => void | Promise<void>) | undefined;
+  let activeTurn:
+    | {
+        sessionId: string;
+        systemPromptFile?: string;
+        onProgress?: (text: string) => void | Promise<void>;
+      }
+    | undefined;
 
   const toolServer = new HostToolServer([
     {
       name: "ask_code_assistant",
       description:
-        "Delegate a project codebase, game formula, config, or protocol lookup to the read-only code research assistant and return factual findings.",
+        "Submit a project codebase, game formula, config, or protocol lookup to the background read-only code research assistant. Returns immediately while the assistant works in the background.",
       inputSchema: {
         type: "object",
         properties: {
@@ -102,29 +108,49 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
             type: "string",
             description: "Clear, self-contained question to investigate in the project codebase.",
           },
-          ackMessage: {
-            type: "string",
-            description:
-              "Short in-character acknowledgement sent to the user immediately before starting the lookup.",
-          },
         },
         required: ["question"],
         additionalProperties: false,
       },
-      handler: async (args) => {
+      handler: (args) => {
         const question = String(args.question ?? "").trim();
         if (!question) {
           throw new Error("question must not be empty");
         }
-        const ack = String(args.ackMessage ?? "").trim() || "好的，我去帮你查一下，稍等～";
-        if (activeOnProgress) {
-          try {
-            await activeOnProgress(ack);
-          } catch (err) {
-            console.warn("[Hybrid] failed to send ack message:", err);
-          }
-        }
-        return await claude.ask(`code-assistant-${Date.now()}`, question);
+        const turn = activeTurn;
+        const taskId = `code-assistant-${Date.now()}`;
+        console.log(`[TaskAgent] started background task ${taskId} for ${turn?.sessionId ?? "unknown"}`);
+
+        // Run Claude in the background so pi's MCP call never hits the 60s tool timeout.
+        void claude
+          .ask(taskId, question)
+          .then(async (findings) => {
+            if (!turn?.onProgress) {
+              console.warn(`[TaskAgent] ${taskId} finished, but no onProgress callback to deliver result.`);
+              return;
+            }
+            const synthesisPrompt = [
+              "[系统通知：后台代码助手已完成刚才的查询，请直接用你的角色口吻把以下结论简洁自然地转述给用户，不要暴露本机盘符或完整绝对路径，也不要再次调用 ask_code_assistant]",
+              "",
+              findings,
+            ].join("\n");
+            const finalReply = await piMain.ask(turn.sessionId, synthesisPrompt, {
+              systemPromptFile: turn.systemPromptFile,
+            });
+            await turn.onProgress(finalReply);
+          })
+          .catch(async (err) => {
+            console.error(`[TaskAgent] background task ${taskId} failed:`, err);
+            if (turn?.onProgress) {
+              try {
+                await turn.onProgress("抱歉，刚才后台查代码时出了点状况，稍后再试一下吧。");
+              } catch (notifyErr) {
+                console.error(`[TaskAgent] failed to notify error for ${taskId}:`, notifyErr);
+              }
+            }
+          });
+
+        return "已受理：后台代码助手已开始查阅，查完后会自动推送给你整理回复。请先用简短自然的角色口吻告知用户正在查询中。";
       },
     },
   ]);
@@ -147,12 +173,17 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
 
   agent = {
     async ask(sessionId, prompt, options) {
-      activeOnProgress = options?.onProgress;
+      const turn = {
+        sessionId,
+        systemPromptFile: options?.systemPromptFile,
+        onProgress: options?.onProgress,
+      };
+      activeTurn = turn;
       try {
         return await piMain.ask(sessionId, prompt, options);
       } finally {
-        if (activeOnProgress === options?.onProgress) {
-          activeOnProgress = undefined;
+        if (activeTurn === turn) {
+          activeTurn = undefined;
         }
       }
     },

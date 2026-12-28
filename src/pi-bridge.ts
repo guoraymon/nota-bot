@@ -195,11 +195,12 @@ export class PiBridge implements AgentBridge {
     } else if (this.noTools) {
       args.push("--no-tools", "--no-mcp");
     }
-    args.push("--");
-    for (const imgPath of options.images ?? []) {
-      args.push(`@${imgPath}`);
+    if (options.images && options.images.length > 0) {
+      args.push("--");
+      for (const imgPath of options.images) {
+        args.push(`@${imgPath}`);
+      }
     }
-    args.push(prompt);
 
     const env = this.mcpServer
       ? { ...process.env, [MCP_TOKEN_ENV_VAR]: this.mcpServer.token }
@@ -208,7 +209,7 @@ export class PiBridge implements AgentBridge {
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: this.cwd,
       env,
-      stdin: "ignore",
+      stdin: new TextEncoder().encode(prompt),
       stdout: "pipe",
       stderr: "pipe",
     });
