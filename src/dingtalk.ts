@@ -149,32 +149,56 @@ function normalizeDingTalkMarkdown(text: string): string {
     .join("");
 }
 
+function splitChatBubbles(text: string): string[] {
+  const trimmed = text.trim();
+  if (!trimmed || hasMarkdown(trimmed) || trimmed.length > 240) {
+    return [trimmed];
+  }
+  const parts = trimmed
+    .split(/\r?\n\s*\r?\n/)
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length >= 2 && parts.length <= 4 && parts.every((p) => p.length <= 90)) {
+    return parts;
+  }
+  return [trimmed];
+}
+
 async function replyViaWebhook(sessionWebhook: string, content: string, atUserId?: string): Promise<void> {
-  const at = atUserId ? { atUserIds: [atUserId] } : undefined;
-  const payload = hasMarkdown(content)
-    ? {
-        msgtype: "markdown",
-        markdown: {
-          title: extractTitle(content),
-          text: normalizeDingTalkMarkdown(content),
-        },
-        ...(at ? { at } : {}),
-      }
-    : {
-        msgtype: "text",
-        text: { content },
-        ...(at ? { at } : {}),
-      };
+  const bubbles = splitChatBubbles(content);
+  for (let i = 0; i < bubbles.length; i++) {
+    if (i > 0) {
+      const delayMs = 450 + Math.floor(Math.random() * 400);
+      await Bun.sleep(delayMs);
+    }
+    const bubble = bubbles[i]!;
+    // Only @-mention on the first bubble in group chat to avoid repeated pings.
+    const at = i === 0 && atUserId ? { atUserIds: [atUserId] } : undefined;
+    const payload = hasMarkdown(bubble)
+      ? {
+          msgtype: "markdown",
+          markdown: {
+            title: extractTitle(bubble),
+            text: normalizeDingTalkMarkdown(bubble),
+          },
+          ...(at ? { at } : {}),
+        }
+      : {
+          msgtype: "text",
+          text: { content: bubble },
+          ...(at ? { at } : {}),
+        };
 
-  const res = await fetch(sessionWebhook, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
+    const res = await fetch(sessionWebhook, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
 
-  if (!res.ok) {
-    const body = await res.text();
-    throw new Error(`DingTalk webhook failed (${res.status}): ${body}`);
+    if (!res.ok) {
+      const body = await res.text();
+      throw new Error(`DingTalk webhook failed (${res.status}): ${body}`);
+    }
   }
 }
 
