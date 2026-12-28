@@ -57,7 +57,8 @@ const CLAUDE_TOOL_BOUNDARY_PROMPT = [
 const HYBRID_MAIN_PROMPT = [
   "## 代码助手委派说明",
   "日常闲聊和常识问题直接按角色口吻回复，不要调用工具。",
-  "当用户询问项目代码、数值公式、配置、协议或具体实现细节时，调用 `ask_code_assistant` 工具查证客观事实，拿到结果后再用你的角色口吻简洁自然地转述给用户（不要暴露本机盘符或完整绝对路径）。",
+  "当用户询问项目代码、数值公式、配置、协议或具体实现细节时，调用 `ask_code_assistant` 工具查证客观事实；调用时请同时传入简短、符合你角色口吻的 `ackMessage`（例如告知对方正在去查），系统会先发给用户。",
+  "拿到工具结果后再用你的角色口吻简洁自然地转述给用户（不要暴露本机盘符或完整绝对路径）。",
   "你没有直接读写本地文件或执行命令的能力；如果用户要求修改代码或执行命令，请礼貌拒绝。",
 ].join("\n");
 
@@ -87,6 +88,8 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     workspacePrompt: HYBRID_SUBTASK_PROMPT,
   });
 
+  let activeOnProgress: ((text: string) => void | Promise<void>) | undefined;
+
   const toolServer = new HostToolServer([
     {
       name: "ask_code_assistant",
@@ -99,6 +102,11 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
             type: "string",
             description: "Clear, self-contained question to investigate in the project codebase.",
           },
+          ackMessage: {
+            type: "string",
+            description:
+              "Short in-character acknowledgement sent to the user immediately before starting the lookup.",
+          },
         },
         required: ["question"],
         additionalProperties: false,
@@ -108,6 +116,14 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
         if (!question) {
           throw new Error("question must not be empty");
         }
+        const ack = String(args.ackMessage ?? "").trim() || "好的，我去帮你查一下，稍等～";
+        if (activeOnProgress) {
+          try {
+            await activeOnProgress(ack);
+          } catch (err) {
+            console.warn("[Hybrid] failed to send ack message:", err);
+          }
+        }
         return await claude.ask(`code-assistant-${Date.now()}`, question);
       },
     },
@@ -115,7 +131,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   const mcpEndpoint = toolServer.start();
   stoppers.push(() => toolServer.stop());
 
-  agent = new PiBridge({
+  const piMain = new PiBridge({
     bin: config.pi?.bin || process.env.PI_BIN,
     cwd: config.pi?.cwd || process.env.PI_CWD,
     model: config.pi?.model || process.env.PI_MODEL,
@@ -128,6 +144,19 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     mcpServer: mcpEndpoint,
     workspacePrompt: HYBRID_MAIN_PROMPT,
   });
+
+  agent = {
+    async ask(sessionId, prompt, options) {
+      activeOnProgress = options?.onProgress;
+      try {
+        return await piMain.ask(sessionId, prompt, options);
+      } finally {
+        if (activeOnProgress === options?.onProgress) {
+          activeOnProgress = undefined;
+        }
+      }
+    },
+  };
   console.log(`Using PiBridge (main) -> ClaudeBridge (taskAgent MCP tool at ${mcpEndpoint.url})`);
 } else if (config.agent === "claude") {
   const allowedPaths = config.allowedPaths ?? [];
@@ -201,7 +230,12 @@ async function startQQChannel(
     console.log(`[${label}] ${msg.author.id}: ${content}`);
 
     try {
-      const reply = await agent.ask(sessionId, content, { systemPromptFile });
+      const reply = await agent.ask(sessionId, content, {
+        systemPromptFile,
+        onProgress: async (text) => {
+          await bot.sendText(msg.replyTarget, text);
+        },
+      });
       await bot.sendText(msg.replyTarget, reply);
     } catch (err) {
       console.error(`[${label}] agent bridge error for ${msg.author.id}:`, err);

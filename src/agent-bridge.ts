@@ -1,5 +1,6 @@
 export interface AgentAskOptions {
   systemPromptFile?: string;
+  onProgress?: (text: string) => void | Promise<void>;
 }
 
 export interface AgentBridge {

@@ -103,6 +103,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     try {
       const reply = await options.agent.ask(sessionId, content, {
         systemPromptFile: options.systemPromptFile,
+        onProgress: (text) => replyViaWebhook(webhook, text),
       });
       await replyViaWebhook(webhook, reply);
     } catch (err) {
