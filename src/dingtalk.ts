@@ -1,3 +1,7 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from "dingtalk-stream";
 import type { AgentBridge } from "./agent-bridge";
 
@@ -8,9 +12,16 @@ export interface DingTalkBotOptions {
   systemPromptFile?: string;
 }
 
+interface DingTalkRichTextItem {
+  text?: string;
+  downloadCode?: string;
+  type?: string;
+}
+
 interface DingTalkRobotMessage {
   conversationType?: string;
   msgtype?: string;
+  robotCode?: string;
   senderId?: string;
   senderStaffId?: string;
   senderNick?: string;
@@ -18,6 +29,102 @@ interface DingTalkRobotMessage {
   text?: {
     content?: string;
   };
+  content?: {
+    downloadCode?: string;
+    richText?: DingTalkRichTextItem[];
+  };
+}
+
+const MEDIA_DIR = join(tmpdir(), "nota-bot-media");
+
+function extFromContentType(contentType: string | null): string {
+  const ct = (contentType ?? "").toLowerCase();
+  if (ct.includes("jpeg") || ct.includes("jpg")) return ".jpg";
+  if (ct.includes("webp")) return ".webp";
+  if (ct.includes("gif")) return ".gif";
+  return ".png";
+}
+
+function createDingTalkDownloader(clientId: string, clientSecret: string) {
+  let cachedToken: { token: string; expiresAt: number } | undefined;
+
+  async function getAccessToken(): Promise<string> {
+    if (cachedToken && Date.now() < cachedToken.expiresAt) {
+      return cachedToken.token;
+    }
+    const res = await fetch("https://api.dingtalk.com/v1.0/oauth2/accessToken", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ appKey: clientId, appSecret: clientSecret }),
+    });
+    if (!res.ok) {
+      throw new Error(`DingTalk accessToken failed (${res.status}): ${await res.text()}`);
+    }
+    const json = (await res.json()) as { accessToken?: string; expireIn?: number };
+    if (!json.accessToken) {
+      throw new Error("DingTalk accessToken response missing accessToken");
+    }
+    const expireInMs = Math.max(60, (json.expireIn ?? 7200) - 60) * 1000;
+    cachedToken = { token: json.accessToken, expiresAt: Date.now() + expireInMs };
+    return json.accessToken;
+  }
+
+  return async function downloadImage(downloadCode: string, robotCode: string): Promise<string> {
+    const accessToken = await getAccessToken();
+    const metaRes = await fetch("https://api.dingtalk.com/v1.0/robot/messageFiles/download", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-acs-dingtalk-access-token": accessToken,
+      },
+      body: JSON.stringify({ downloadCode, robotCode }),
+    });
+    if (!metaRes.ok) {
+      throw new Error(`DingTalk file download meta failed (${metaRes.status}): ${await metaRes.text()}`);
+    }
+    const meta = (await metaRes.json()) as { downloadUrl?: string };
+    if (!meta.downloadUrl) {
+      throw new Error("DingTalk file download response missing downloadUrl");
+    }
+
+    const fileRes = await fetch(meta.downloadUrl);
+    if (!fileRes.ok) {
+      throw new Error(`DingTalk image fetch failed (${fileRes.status})`);
+    }
+    const ext = extFromContentType(fileRes.headers.get("content-type"));
+    mkdirSync(MEDIA_DIR, { recursive: true });
+    const filePath = join(MEDIA_DIR, `${randomUUID()}${ext}`);
+    await Bun.write(filePath, await fileRes.arrayBuffer());
+    return filePath;
+  };
+}
+
+function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
+  if (data.msgtype === "text") {
+    const text = data.text?.content?.trim() ?? "";
+    return text ? { text, downloadCodes: [] } : undefined;
+  }
+  if (data.msgtype === "picture") {
+    const code = data.content?.downloadCode;
+    return code ? { text: "", downloadCodes: [code] } : undefined;
+  }
+  if (data.msgtype === "richText" && Array.isArray(data.content?.richText)) {
+    const texts: string[] = [];
+    const downloadCodes: string[] = [];
+    for (const item of data.content.richText) {
+      if (item.text?.trim()) {
+        texts.push(item.text.trim());
+      }
+      if (item.downloadCode) {
+        downloadCodes.push(item.downloadCode);
+      }
+    }
+    if (texts.length === 0 && downloadCodes.length === 0) {
+      return undefined;
+    }
+    return { text: texts.join("\n"), downloadCodes };
+  }
+  return undefined;
 }
 
 function hasMarkdown(text: string): boolean {
@@ -72,6 +179,8 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     clientSecret: options.clientSecret,
   });
 
+  const downloadImage = createDingTalkDownloader(options.clientId, options.clientSecret);
+
   client.registerCallbackListener(TOPIC_ROBOT, async (res: DWClientDownStream) => {
     // Ack immediately so DingTalk does not retry while pi is processing.
     client.socketCallBackResponse(res.headers.messageId, {});
@@ -84,26 +193,35 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
       return;
     }
 
-    // Only handle 1:1 private text messages ("1" = single chat, "2" = group chat).
-    if (data.conversationType !== "1" || data.msgtype !== "text") {
+    // Only handle 1:1 private messages ("1" = single chat, "2" = group chat).
+    if (data.conversationType !== "1") {
       return;
     }
 
-    const content = data.text?.content?.trim();
+    const parsed = extractDingTalkInput(data);
     const webhook = data.sessionWebhook;
     const userId = data.senderStaffId ?? data.senderId;
 
-    if (!content || !webhook || !userId) {
+    if (!parsed || !webhook || !userId) {
       return;
     }
 
+    const robotCode = data.robotCode ?? options.clientId;
+    const content = parsed.text || "请查看这张图片并回复我。";
     const sessionId = `dingtalk-c2c-${userId}`;
-    console.log(`[DingTalk C2C] ${data.senderNick ?? userId}: ${content}`);
+    console.log(
+      `[DingTalk C2C] ${data.senderNick ?? userId}: ${content}${parsed.downloadCodes.length > 0 ? ` [${parsed.downloadCodes.length} image(s)]` : ""}`
+    );
 
+    const downloadedImages: string[] = [];
     try {
+      for (const code of parsed.downloadCodes) {
+        downloadedImages.push(await downloadImage(code, robotCode));
+      }
       const reply = await options.agent.ask(sessionId, content, {
         systemPromptFile: options.systemPromptFile,
         onProgress: (text) => replyViaWebhook(webhook, text),
+        images: downloadedImages.length > 0 ? downloadedImages : undefined,
       });
       await replyViaWebhook(webhook, reply);
     } catch (err) {
@@ -112,6 +230,14 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
         await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。");
       } catch (replyErr) {
         console.error("[DingTalk C2C] failed to send error reply:", replyErr);
+      }
+    } finally {
+      for (const imgPath of downloadedImages) {
+        try {
+          rmSync(imgPath, { force: true });
+        } catch {
+          // ignore cleanup errors
+        }
       }
     }
   });
