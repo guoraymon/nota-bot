@@ -4,12 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from "dingtalk-stream";
 import type { AgentBridge } from "./agent-bridge";
+import type { StickerLibrary } from "./stickers";
 
 export interface DingTalkBotOptions {
   clientId: string;
   clientSecret: string;
   agent: AgentBridge;
   systemPromptFile?: string;
+  stickers?: StickerLibrary;
 }
 
 interface DingTalkRichTextItem {
@@ -47,8 +49,9 @@ function extFromContentType(contentType: string | null): string {
   return ".png";
 }
 
-function createDingTalkDownloader(clientId: string, clientSecret: string) {
+function createDingTalkMediaClient(clientId: string, clientSecret: string) {
   let cachedToken: { token: string; expiresAt: number } | undefined;
+  const mediaIdCache = new Map<string, { mediaId: string; expiresAt: number }>();
 
   async function getAccessToken(): Promise<string> {
     if (cachedToken && Date.now() < cachedToken.expiresAt) {
@@ -71,7 +74,7 @@ function createDingTalkDownloader(clientId: string, clientSecret: string) {
     return json.accessToken;
   }
 
-  return async function downloadImage(downloadCode: string, robotCode: string): Promise<string> {
+  async function downloadImage(downloadCode: string, robotCode: string): Promise<string> {
     const accessToken = await getAccessToken();
     const metaRes = await fetch("https://api.dingtalk.com/v1.0/robot/messageFiles/download", {
       method: "POST",
@@ -98,7 +101,82 @@ function createDingTalkDownloader(clientId: string, clientSecret: string) {
     const filePath = join(MEDIA_DIR, `${randomUUID()}${ext}`);
     await Bun.write(filePath, await fileRes.arrayBuffer());
     return filePath;
-  };
+  }
+
+  async function uploadImage(filePath: string): Promise<string> {
+    const cached = mediaIdCache.get(filePath);
+    if (cached && Date.now() < cached.expiresAt) {
+      return cached.mediaId;
+    }
+
+    const accessToken = await getAccessToken();
+    const form = new FormData();
+    form.append("media", Bun.file(filePath));
+    const res = await fetch(
+      `https://oapi.dingtalk.com/media/upload?access_token=${encodeURIComponent(accessToken)}&type=image`,
+      { method: "POST", body: form }
+    );
+    if (!res.ok) {
+      throw new Error(`DingTalk media upload failed (${res.status}): ${await res.text()}`);
+    }
+    const json = (await res.json()) as { errcode?: number; errmsg?: string; media_id?: string };
+    if (json.errcode && json.errcode !== 0) {
+      throw new Error(`DingTalk media upload error (${json.errcode}): ${json.errmsg ?? "unknown"}`);
+    }
+    if (!json.media_id) {
+      throw new Error("DingTalk media upload response missing media_id");
+    }
+
+    // DingTalk media_id is valid for 3 days; cache for 2 days.
+    mediaIdCache.set(filePath, {
+      mediaId: json.media_id,
+      expiresAt: Date.now() + 48 * 60 * 60 * 1000,
+    });
+    return json.media_id;
+  }
+
+  async function sendImage(target: {
+    robotCode: string;
+    isGroup: boolean;
+    userId: string;
+    conversationId?: string;
+    filePath: string;
+  }): Promise<void> {
+    const accessToken = await getAccessToken();
+    const mediaId = await uploadImage(target.filePath);
+    const msgParam = JSON.stringify({ photoURL: mediaId });
+
+    const endpoint = target.isGroup
+      ? "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
+      : "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend";
+    const body = target.isGroup
+      ? {
+          robotCode: target.robotCode,
+          openConversationId: target.conversationId,
+          msgKey: "sampleImageMsg",
+          msgParam,
+        }
+      : {
+          robotCode: target.robotCode,
+          userIds: [target.userId],
+          msgKey: "sampleImageMsg",
+          msgParam,
+        };
+
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-acs-dingtalk-access-token": accessToken,
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(`DingTalk sendImage failed (${res.status}): ${await res.text()}`);
+    }
+  }
+
+  return { downloadImage, sendImage };
 }
 
 function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
@@ -208,7 +286,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     clientSecret: options.clientSecret,
   });
 
-  const downloadImage = createDingTalkDownloader(options.clientId, options.clientSecret);
+  const { downloadImage, sendImage } = createDingTalkMediaClient(options.clientId, options.clientSecret);
 
   client.registerCallbackListener(TOPIC_ROBOT, async (res: DWClientDownStream) => {
     // Ack immediately so DingTalk does not retry while pi is processing.
@@ -253,6 +331,29 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
       `${logScope} ${senderName}: ${rawContent}${parsed.downloadCodes.length > 0 ? ` [${parsed.downloadCodes.length} image(s)]` : ""}`
     );
 
+    const sendReply = async (rawReply: string) => {
+      const extracted = options.stickers ? options.stickers.extract(rawReply) : { text: rawReply };
+      if (extracted.text) {
+        await replyViaWebhook(webhook, extracted.text, atUserId);
+      }
+      if (extracted.stickerPath) {
+        if (extracted.text) {
+          await Bun.sleep(450 + Math.floor(Math.random() * 350));
+        }
+        try {
+          await sendImage({
+            robotCode,
+            isGroup,
+            userId,
+            conversationId: data.conversationId,
+            filePath: extracted.stickerPath,
+          });
+        } catch (imgErr) {
+          console.error(`${logScope} failed to send sticker (${extracted.stickerName}):`, imgErr);
+        }
+      }
+    };
+
     const downloadedImages: string[] = [];
     try {
       for (const code of parsed.downloadCodes) {
@@ -260,10 +361,10 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
       }
       const reply = await options.agent.ask(sessionId, prompt, {
         systemPromptFile: options.systemPromptFile,
-        onProgress: (text) => replyViaWebhook(webhook, text, atUserId),
+        onProgress: sendReply,
         images: downloadedImages.length > 0 ? downloadedImages : undefined,
       });
-      await replyViaWebhook(webhook, reply, atUserId);
+      await sendReply(reply);
     } catch (err) {
       console.error(`${logScope} agent bridge error for ${userId}:`, err);
       try {

@@ -11,6 +11,7 @@ import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 import { SafetyGuard } from "./src/safety";
 import { SessionHistoryReader } from "./src/session-history";
+import { StickerLibrary } from "./src/stickers";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
@@ -41,6 +42,17 @@ const safety = await SafetyGuard.create(config.safety);
 if (safety.enabled) {
   console.log(`Safety guard enabled (guardrail=${safety.guardrailEnabled})`);
 }
+
+const stickers = new StickerLibrary();
+const stickerPrompt = stickers.getPromptInstruction();
+if (stickers.size > 0) {
+  console.log(`Loaded ${stickers.size} sticker(s): ${stickers.names.join(", ")}`);
+}
+
+const joinPrompts = (...parts: Array<string | undefined>): string | undefined => {
+  const valid = parts.filter((p): p is string => Boolean(p && p.trim()));
+  return valid.length > 0 ? valid.join("\n\n") : undefined;
+};
 
 const stoppers: Array<() => void | Promise<void>> = [];
 
@@ -189,7 +201,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt: HYBRID_MAIN_PROMPT,
+    workspacePrompt: joinPrompts(HYBRID_MAIN_PROMPT, stickerPrompt),
   });
 
   agent = {
@@ -253,7 +265,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt,
+    workspacePrompt: joinPrompts(workspacePrompt, stickerPrompt),
   });
   console.log("Using PiBridge");
 }
@@ -318,6 +330,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
       clientSecret: channel.secret,
       agent,
       systemPromptFile,
+      stickers,
     });
     stoppers.push(() => dingtalk.stop());
   }

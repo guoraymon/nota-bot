@@ -29,6 +29,8 @@ contexts/*.md
 !contexts/example.md
 filters/*.txt
 !filters/example.txt
+stickers/*
+!stickers/.gitkeep
 .pi/
 .claude/
 
