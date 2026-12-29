@@ -4,7 +4,9 @@ import { extname, join } from "node:path";
 import {
   classifyTaskError,
   isAbortError,
+  TaskExecutionError,
   type AgentBridge,
+  type AgentRunMetrics,
   type TaskFailureKind,
 } from "./agent-bridge";
 import { MEDIA_DIR } from "./dingtalk-api";
@@ -50,6 +52,8 @@ type TaskAgentLogEvent =
       sessionId: string;
       durationMs: number;
       findingsLength: number;
+      numTurns?: number;
+      costUsd?: number;
     }
   | {
       type: "cancelled";
@@ -64,6 +68,8 @@ type TaskAgentLogEvent =
       durationMs: number;
       errorKind: TaskFailureKind;
       error: string;
+      numTurns?: number;
+      costUsd?: number;
     };
 
 function pad2(n: number): string {
@@ -151,6 +157,8 @@ function formatTaskFailureReply(kind: TaskFailureKind): string {
   switch (kind) {
     case "max_turns":
       return "抱歉，刚才后台查代码时翻找轮次达到上限仍未定位到确切位置（可能涉及未授权的前端/其他仓库代码，或线索范围偏大）。可以补充一下具体模块、仓库或接口名再让我查。";
+    case "max_budget":
+      return "抱歉，刚才后台查代码已达到单次预算上限，尚未定位完所有细节。可以缩小排查范围或指定具体模块后再查。";
     case "timeout":
       return "抱歉，刚才后台查代码超时了，还没来得及整理完结论。可以缩小一下排查范围或补充关键词后重试。";
     case "cli_error":
@@ -309,12 +317,16 @@ export function createTaskAgentController(
         const groupName = turnCtx?.actor?.groupName?.trim();
         const basePrompt = groupName ? `[来源群聊: ${groupName}]\n\n${question}` : question;
         const taskPrompt = `${basePrompt}\n\n${TASK_SCOPE_REMINDER}`;
+        let runMetrics: AgentRunMetrics | undefined;
 
         // Run task agent in the background so pi's MCP call never hits the 60s tool timeout.
         void taskAgent
           .ask(taskSessionId, taskPrompt, {
             signal: controller.signal,
             images: stagedImages.length > 0 ? stagedImages : undefined,
+            onRunMetrics: (metrics) => {
+              runMetrics = metrics;
+            },
           })
           .then(async (findings) => {
             if (state.active === activeEntry) {
@@ -330,6 +342,8 @@ export function createTaskAgentController(
               sessionId: chatSessionId,
               durationMs: Math.max(0, Date.now() - startedAt),
               findingsLength: findings.length,
+              ...(runMetrics?.numTurns !== undefined ? { numTurns: runMetrics.numTurns } : {}),
+              ...(runMetrics?.costUsd !== undefined ? { costUsd: runMetrics.costUsd } : {}),
             });
 
             if (!turnCtx?.onProgress || !mainAgentRef || !toolServerRef) {
@@ -371,6 +385,8 @@ export function createTaskAgentController(
               return;
             }
             const { kind, detail } = classifyTaskError(err);
+            const metrics =
+              runMetrics ?? (err instanceof TaskExecutionError ? err.metrics : undefined);
             logger.log({
               type: "failed",
               taskId: taskSessionId,
@@ -378,6 +394,8 @@ export function createTaskAgentController(
               durationMs: Math.max(0, Date.now() - startedAt),
               errorKind: kind,
               error: detail,
+              ...(metrics?.numTurns !== undefined ? { numTurns: metrics.numTurns } : {}),
+              ...(metrics?.costUsd !== undefined ? { costUsd: metrics.costUsd } : {}),
             });
             console.error(`[TaskAgent] background task ${taskSessionId} failed (${kind}):`, err);
             if (turnCtx?.onProgress) {

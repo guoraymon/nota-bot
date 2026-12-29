@@ -393,4 +393,57 @@ describe("createTaskAgentController", () => {
     expect(started[1]?.questionPreview).toBe("check formula without group");
     expect(started[2]?.questionPreview).toBe("check formula no actor");
   });
+
+  it("logs numTurns and costUsd for completed runs and handles max_budget failures", async () => {
+    const logDir = makeTempDir();
+    let call = 0;
+    const stubAgent: AgentBridge = {
+      ask: (_taskId, _prompt, opts) => {
+        call++;
+        if (call === 1) {
+          opts?.onRunMetrics?.({ numTurns: 6, costUsd: 0.35, subtype: "success" });
+          return Promise.resolve("all good");
+        }
+        return Promise.reject(
+          new TaskExecutionError("max_budget", "Reached max budget", 0, {
+            numTurns: 14,
+            costUsd: 1.5,
+            subtype: "error_max_budget_usd",
+          })
+        );
+      },
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+    const messages: string[] = [];
+
+    await askTool.handler(
+      { question: "ok query" },
+      { turnId: "t15", scope: "chat", sessionId: "qq-metrics-ok" }
+    );
+    await waitFor(() => readJsonl(logDir).length === 2);
+
+    await askTool.handler(
+      { question: "budget query" },
+      {
+        turnId: "t16",
+        scope: "chat",
+        sessionId: "qq-metrics-budget",
+        onProgress: (text) => {
+          messages.push(text);
+        },
+      }
+    );
+    await waitFor(() => messages.length === 1);
+    expect(messages[0]).toContain("预算上限");
+
+    const records = readJsonl(logDir);
+    expect(records[1]?.type).toBe("completed");
+    expect(records[1]?.numTurns).toBe(6);
+    expect(records[1]?.costUsd).toBe(0.35);
+    expect(records[3]?.type).toBe("failed");
+    expect(records[3]?.errorKind).toBe("max_budget");
+    expect(records[3]?.numTurns).toBe(14);
+    expect(records[3]?.costUsd).toBe(1.5);
+  });
 });

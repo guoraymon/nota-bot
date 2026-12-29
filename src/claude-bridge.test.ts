@@ -2,8 +2,8 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { isAbortError, TaskExecutionError } from "./agent-bridge";
-import { ClaudeBridge, deriveBuiltinTools } from "./claude-bridge";
+import { isAbortError, TaskExecutionError, type AgentRunMetrics } from "./agent-bridge";
+import { ClaudeBridge, deriveBuiltinTools, parseClaudeJsonOutput } from "./claude-bridge";
 
 const tempDirs: string[] = [];
 
@@ -281,5 +281,138 @@ describe("ClaudeBridge lean startup flags", () => {
     const toolsIdx = bareArgs.indexOf("--tools");
     expect(toolsIdx).toBeGreaterThanOrEqual(0);
     expect(bareArgs[toolsIdx + 1]).toBe("");
+    expect(defaultArgs[defaultArgs.indexOf("--output-format") + 1]).toBe("json");
+    expect(defaultArgs).not.toContain("--max-budget-usd");
+    expect(bareArgs[bareArgs.indexOf("--output-format") + 1]).toBe("json");
+  });
+
+  it("passes --max-budget-usd only when configured and not in bare mode", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-budget-args",
+      `process.stdout.write(JSON.stringify(process.argv.slice(2)));\n`
+    );
+    const bridge = new ClaudeBridge({
+      bin: fakeBin,
+      cwd: dir,
+      timeoutMs: 10_000,
+      maxBudgetUsd: 1.5,
+    });
+
+    const args = JSON.parse(await bridge.ask("s-bud-args", "check")) as string[];
+    const idx = args.indexOf("--max-budget-usd");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe("1.5");
+
+    const bareArgs = JSON.parse(await bridge.ask("s-bud-bare", "judge", { bare: true })) as string[];
+    expect(bareArgs).not.toContain("--max-budget-usd");
+  });
+});
+
+describe("ClaudeBridge JSON output parsing", () => {
+  it("extracts structured result even when preceded by a stray stdout warning line", () => {
+    const raw = [
+      "[claude-code:unrecognized_model] warning",
+      JSON.stringify({
+        type: "result",
+        subtype: "success",
+        is_error: false,
+        result: "found in Foo.php:12",
+        num_turns: 4,
+        total_cost_usd: 0.42,
+      }),
+    ].join("\n");
+    expect(parseClaudeJsonOutput(raw)).toEqual({
+      result: "found in Foo.php:12",
+      subtype: "success",
+      isError: false,
+      numTurns: 4,
+      costUsd: 0.42,
+      errors: undefined,
+    });
+  });
+
+  it("returns result text, reports metrics, and marks session initialized on success JSON", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-json-ok",
+      `process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "found in Foo.php", num_turns: 4, total_cost_usd: 0.42 }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+    let captured: AgentRunMetrics | undefined;
+
+    const reply = await bridge.ask("s-json-ok", "find foo", {
+      onRunMetrics: (m) => {
+        captured = m;
+      },
+    });
+    expect(reply).toBe("found in Foo.php");
+    expect(captured).toEqual({ numTurns: 4, costUsd: 0.42, subtype: "success" });
+
+    const sessions = JSON.parse(readFileSync(join(dir, ".claude", "sessions.json"), "utf8"));
+    expect(sessions["s-json-ok"].initialized).toBe(true);
+  });
+
+  it("throws max_turns on JSON error_max_turns with exit 0 and keeps session uninitialized", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-json-max-turns",
+      `process.stdout.write(JSON.stringify({ type: "result", subtype: "error_max_turns", is_error: false, num_turns: 31, total_cost_usd: 2.5, errors: ["Reached max turns (30)"] }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+    let captured: AgentRunMetrics | undefined;
+
+    let caught: unknown;
+    try {
+      await bridge.ask("s-json-max-turns", "find loop", {
+        onRunMetrics: (m) => {
+          captured = m;
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TaskExecutionError);
+    expect((caught as TaskExecutionError).kind).toBe("max_turns");
+    expect((caught as TaskExecutionError).metrics).toEqual({
+      numTurns: 31,
+      costUsd: 2.5,
+      subtype: "error_max_turns",
+    });
+    expect(captured).toEqual({ numTurns: 31, costUsd: 2.5, subtype: "error_max_turns" });
+    const sessions = JSON.parse(readFileSync(join(dir, ".claude", "sessions.json"), "utf8"));
+    expect(sessions["s-json-max-turns"].initialized).toBe(false);
+  });
+
+  it("throws max_budget on JSON error_max_budget_usd with exit 0 and keeps session uninitialized", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-json-max-budget",
+      `process.stdout.write(JSON.stringify({ type: "result", subtype: "error_max_budget_usd", is_error: false, num_turns: 12, total_cost_usd: 1.5 }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+    let captured: AgentRunMetrics | undefined;
+
+    let caught: unknown;
+    try {
+      await bridge.ask("s-json-max-budget", "expensive query", {
+        onRunMetrics: (m) => {
+          captured = m;
+        },
+      });
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TaskExecutionError);
+    expect((caught as TaskExecutionError).kind).toBe("max_budget");
+    expect(captured).toEqual({ numTurns: 12, costUsd: 1.5, subtype: "error_max_budget_usd" });
+    const sessions = JSON.parse(readFileSync(join(dir, ".claude", "sessions.json"), "utf8"));
+    expect(sessions["s-json-max-budget"].initialized).toBe(false);
   });
 });

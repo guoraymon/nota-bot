@@ -7,6 +7,7 @@ import {
   TaskExecutionError,
   type AgentAskOptions,
   type AgentBridge,
+  type AgentRunMetrics,
 } from "./agent-bridge";
 import type { SafetyGuard } from "./safety";
 
@@ -21,6 +22,7 @@ export interface ClaudeBridgeOptions {
   denyPatterns?: string[];
   timeoutMs?: number;
   maxTurns?: number;
+  maxBudgetUsd?: number;
   safety?: SafetyGuard;
   workspacePrompt?: string;
 }
@@ -70,6 +72,60 @@ const DEFAULT_DENY_TOOLS = [
 
 const MAX_TURNS_ERROR_RE = /reached max turns|max_turns_reached|error_max_turns/i;
 const MAX_TURNS_STDOUT_RE = /^Error:\s*Reached max turns\b/i;
+const MAX_BUDGET_ERROR_RE = /error_max_budget_usd|max_budget|budget.*exceeded|exceeded.*budget/i;
+
+export interface ParsedClaudeJsonResult {
+  result?: string;
+  subtype?: string;
+  isError?: boolean;
+  numTurns?: number;
+  costUsd?: number;
+  errors?: string[];
+}
+
+function asClaudeResultObject(value: unknown): ParsedClaudeJsonResult | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const looksLikeResult =
+    obj.type === "result" ||
+    typeof obj.subtype === "string" ||
+    typeof obj.result === "string" ||
+    typeof obj.is_error === "boolean";
+  if (!looksLikeResult) return undefined;
+  return {
+    result: typeof obj.result === "string" ? obj.result : undefined,
+    subtype: typeof obj.subtype === "string" ? obj.subtype : undefined,
+    isError: typeof obj.is_error === "boolean" ? obj.is_error : undefined,
+    numTurns: typeof obj.num_turns === "number" ? obj.num_turns : undefined,
+    costUsd: typeof obj.total_cost_usd === "number" ? obj.total_cost_usd : undefined,
+    errors: Array.isArray(obj.errors)
+      ? obj.errors.filter((e): e is string => typeof e === "string")
+      : undefined,
+  };
+}
+
+export function parseClaudeJsonOutput(rawStdout: string): ParsedClaudeJsonResult | undefined {
+  const trimmed = rawStdout.trim();
+  if (!trimmed) return undefined;
+  try {
+    const direct = asClaudeResultObject(JSON.parse(trimmed));
+    if (direct) return direct;
+  } catch {
+    // fall through to line-by-line scan
+  }
+  const lines = trimmed.split(/\r?\n/);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    const line = lines[i]!.trim();
+    if (!line.startsWith("{")) continue;
+    try {
+      const parsed = asClaudeResultObject(JSON.parse(line));
+      if (parsed) return parsed;
+    } catch {
+      // keep scanning
+    }
+  }
+  return undefined;
+}
 
 export function deriveBuiltinTools(allowedTools: readonly string[]): string[] {
   const seen = new Set<string>();
@@ -101,6 +157,7 @@ export class ClaudeBridge implements AgentBridge {
   private readonly denyPatterns: readonly string[];
   private readonly timeoutMs?: number;
   private readonly maxTurns?: number;
+  private readonly maxBudgetUsd?: number;
   private readonly safety?: SafetyGuard;
   private readonly workspacePrompt?: string;
   private readonly localSettingsPath: string;
@@ -120,6 +177,10 @@ export class ClaudeBridge implements AgentBridge {
     this.denyPatterns = options.denyPatterns ?? [];
     this.timeoutMs = options.timeoutMs === undefined ? 600_000 : options.timeoutMs > 0 ? options.timeoutMs : undefined;
     this.maxTurns = options.maxTurns === undefined ? 30 : options.maxTurns > 0 ? options.maxTurns : undefined;
+    this.maxBudgetUsd =
+      options.maxBudgetUsd !== undefined && options.maxBudgetUsd > 0
+        ? options.maxBudgetUsd
+        : undefined;
     this.safety = options.safety;
     this.workspacePrompt = options.workspacePrompt;
 
@@ -305,6 +366,8 @@ export class ClaudeBridge implements AgentBridge {
 
     const args = [
       "--print",
+      "--output-format",
+      "json",
       "--disable-slash-commands",
       "--strict-mcp-config",
       "--setting-sources",
@@ -322,8 +385,13 @@ export class ClaudeBridge implements AgentBridge {
 
     if (options.bare) {
       args.push("--max-turns", "1");
-    } else if (this.maxTurns) {
-      args.push("--max-turns", String(this.maxTurns));
+    } else {
+      if (this.maxTurns) {
+        args.push("--max-turns", String(this.maxTurns));
+      }
+      if (this.maxBudgetUsd) {
+        args.push("--max-budget-usd", String(this.maxBudgetUsd));
+      }
     }
 
     if (!options.bare) {
@@ -412,14 +480,66 @@ export class ClaudeBridge implements AgentBridge {
       }
 
       const trimmedStdout = stdout.trim();
-      if (exitCode !== 0) {
-        const parts = [trimmedStdout, stderr.trim()].filter(Boolean);
-        const detail = parts.join("\n") || `exit code ${exitCode}`;
-        const kind = MAX_TURNS_ERROR_RE.test(detail) ? "max_turns" : "cli_error";
-        throw new TaskExecutionError(kind, `claude CLI failed (${exitCode}): ${detail}`, exitCode);
+      const parsed = parseClaudeJsonOutput(trimmedStdout);
+      const metrics: AgentRunMetrics | undefined =
+        parsed &&
+        (parsed.numTurns !== undefined ||
+          parsed.costUsd !== undefined ||
+          parsed.subtype !== undefined)
+          ? {
+              numTurns: parsed.numTurns,
+              costUsd: parsed.costUsd,
+              subtype: parsed.subtype,
+            }
+          : undefined;
+      if (metrics) {
+        options.onRunMetrics?.(metrics);
       }
 
-      if (MAX_TURNS_STDOUT_RE.test(trimmedStdout)) {
+      if (parsed?.subtype === "error_max_turns") {
+        const detail =
+          parsed.errors?.join("; ") || parsed.result?.trim() || "Reached max turns";
+        throw new TaskExecutionError(
+          "max_turns",
+          `claude CLI reached max turns: ${detail}`,
+          exitCode,
+          metrics
+        );
+      }
+
+      if (parsed?.subtype === "error_max_budget_usd") {
+        const detail =
+          parsed.errors?.join("; ") || parsed.result?.trim() || "Reached max budget";
+        throw new TaskExecutionError(
+          "max_budget",
+          `claude CLI reached max budget: ${detail}`,
+          exitCode,
+          metrics
+        );
+      }
+
+      if (exitCode !== 0 || parsed?.isError) {
+        const parts = [
+          parsed?.errors?.join("; "),
+          parsed?.result?.trim(),
+          parsed ? undefined : trimmedStdout,
+          stderr.trim(),
+        ].filter(Boolean);
+        const detail = parts.join("\n") || `exit code ${exitCode}`;
+        const kind = MAX_TURNS_ERROR_RE.test(detail)
+          ? "max_turns"
+          : MAX_BUDGET_ERROR_RE.test(detail)
+            ? "max_budget"
+            : "cli_error";
+        throw new TaskExecutionError(
+          kind,
+          `claude CLI failed (${exitCode}): ${detail}`,
+          exitCode,
+          metrics
+        );
+      }
+
+      if (!parsed && MAX_TURNS_STDOUT_RE.test(trimmedStdout)) {
         throw new TaskExecutionError("max_turns", `claude CLI reached max turns: ${trimmedStdout}`, 0);
       }
 
@@ -428,7 +548,7 @@ export class ClaudeBridge implements AgentBridge {
         this.saveSessions();
       }
 
-      const reply = trimmedStdout || "(空回复)";
+      const reply = (parsed ? (parsed.result ?? "").trim() : trimmedStdout) || "(空回复)";
       if (options.bare) {
         return reply;
       }

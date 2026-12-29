@@ -11,17 +11,30 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof TaskAbortedError || (err instanceof Error && err.name === "AbortError");
 }
 
-export type TaskFailureKind = "max_turns" | "timeout" | "cli_error";
+export interface AgentRunMetrics {
+  readonly numTurns?: number;
+  readonly costUsd?: number;
+  readonly subtype?: string;
+}
+
+export type TaskFailureKind = "max_turns" | "max_budget" | "timeout" | "cli_error";
 
 export class TaskExecutionError extends Error {
   readonly kind: TaskFailureKind;
   readonly exitCode?: number;
+  readonly metrics?: AgentRunMetrics;
 
-  constructor(kind: TaskFailureKind, message: string, exitCode?: number) {
+  constructor(
+    kind: TaskFailureKind,
+    message: string,
+    exitCode?: number,
+    metrics?: AgentRunMetrics
+  ) {
     super(message);
     this.name = "TaskExecutionError";
     this.kind = kind;
     this.exitCode = exitCode;
+    this.metrics = metrics;
   }
 }
 
@@ -32,6 +45,9 @@ export function classifyTaskError(err: unknown): { kind: TaskFailureKind; detail
   const detail = err instanceof Error ? err.message : String(err);
   if (/reached max turns|max_turns_reached|error_max_turns/i.test(detail)) {
     return { kind: "max_turns", detail };
+  }
+  if (/max_budget|budget.*exceeded|exceeded.*budget/i.test(detail)) {
+    return { kind: "max_budget", detail };
   }
   if (/timed out/i.test(detail)) {
     return { kind: "timeout", detail };
@@ -77,6 +93,8 @@ export interface AgentAskOptions {
   cwd?: string;
   /** Override allowed tools list for this call only. */
   allowedTools?: readonly string[];
+  /** Optional callback receiving structured run metrics (turns, cost, subtype). */
+  onRunMetrics?: (metrics: AgentRunMetrics) => void;
 }
 
 export interface AgentBridge {

@@ -188,6 +188,7 @@ function createClaudeSubtaskBridge(allowedPaths: string[]): ClaudeBridge {
       config.claude?.timeoutMs ??
       (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
     maxTurns: config.claude?.maxTurns,
+    maxBudgetUsd: config.claude?.maxBudgetUsd,
     safety,
     workspacePrompt: HYBRID_SUBTASK_PROMPT,
   });
@@ -260,6 +261,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       config.claude?.timeoutMs ??
       (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
     maxTurns: config.claude?.maxTurns,
+    maxBudgetUsd: config.claude?.maxBudgetUsd,
     safety,
     workspacePrompt: joinPrompts(
       CHAT_CONVENTIONS_PROMPT,
