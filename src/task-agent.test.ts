@@ -342,4 +342,49 @@ describe("createTaskAgentController", () => {
     expect(seen).toHaveLength(2);
     await waitFor(() => !existsSync(seen[1]!));
   });
+
+  it("prepends source group name to task prompt when actor.groupName is provided", async () => {
+    const logDir = makeTempDir();
+    const seenPrompts: string[] = [];
+    const stubAgent: AgentBridge = {
+      ask: (_taskId, prompt) => {
+        seenPrompts.push(prompt);
+        return Promise.resolve("ok");
+      },
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+
+    await askTool.handler(
+      { question: "check formula" },
+      {
+        turnId: "t12",
+        scope: "chat",
+        sessionId: "dingtalk-group-1",
+        actor: { channel: "dingtalk", isGroup: true, groupName: "  项目研发群  " },
+      }
+    );
+    await askTool.handler(
+      { question: "check formula without group" },
+      {
+        turnId: "t13",
+        scope: "chat",
+        sessionId: "dingtalk-group-2",
+        actor: { channel: "dingtalk", isGroup: true, groupName: "   " },
+      }
+    );
+    await askTool.handler(
+      { question: "check formula no actor" },
+      {
+        turnId: "t14",
+        scope: "chat",
+        sessionId: "dingtalk-c2c-1",
+      }
+    );
+
+    await waitFor(() => seenPrompts.length === 3);
+    expect(seenPrompts[0]).toBe("[来源群聊: 项目研发群]\n\ncheck formula");
+    expect(seenPrompts[1]).toBe("check formula without group");
+    expect(seenPrompts[2]).toBe("check formula no actor");
+  });
 });

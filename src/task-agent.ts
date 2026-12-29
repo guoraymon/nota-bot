@@ -303,9 +303,12 @@ export function createTaskAgentController(
           }`
         );
 
+        const groupName = turnCtx?.actor?.groupName?.trim();
+        const taskPrompt = groupName ? `[来源群聊: ${groupName}]\n\n${question}` : question;
+
         // Run task agent in the background so pi's MCP call never hits the 60s tool timeout.
         void taskAgent
-          .ask(taskSessionId, question, {
+          .ask(taskSessionId, taskPrompt, {
             signal: controller.signal,
             images: stagedImages.length > 0 ? stagedImages : undefined,
           })

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import {
   deliverDingTalkReply,
   extractDingTalkInput,
+  formatDingTalkPrompt,
   resolveDingTalkRawContent,
   splitWebhookMessages,
 } from "./dingtalk";
@@ -261,6 +262,65 @@ describe("extractDingTalkInput", () => {
         text: { content: "   " },
       })
     ).toBeUndefined();
+  });
+});
+
+describe("formatDingTalkPrompt", () => {
+  test("prepends group name and sender name for group messages", () => {
+    expect(
+      formatDingTalkPrompt("帮我查一下配置", {
+        isGroup: true,
+        senderName: "张三",
+        groupName: "项目研发群",
+      })
+    ).toBe("[群聊 项目研发群] [群成员 张三]: 帮我查一下配置");
+  });
+
+  test("falls back to sender-only prefix when groupName is missing or blank", () => {
+    expect(
+      formatDingTalkPrompt("你好", {
+        isGroup: true,
+        senderName: "张三",
+      })
+    ).toBe("[群成员 张三]: 你好");
+
+    expect(
+      formatDingTalkPrompt("你好", {
+        isGroup: true,
+        senderName: "张三",
+        groupName: "   ",
+      })
+    ).toBe("[群成员 张三]: 你好");
+
+    expect(
+      formatDingTalkPrompt("你好", {
+        isGroup: true,
+        senderName: "张三",
+        groupName: "  测试群  ",
+      })
+    ).toBe("[群聊 测试群] [群成员 张三]: 你好");
+  });
+
+  test("returns raw content unchanged for private chat even if groupName is passed", () => {
+    expect(
+      formatDingTalkPrompt("私聊消息", {
+        isGroup: false,
+        senderName: "张三",
+        groupName: "项目研发群",
+      })
+    ).toBe("私聊消息");
+  });
+
+  test("keeps passthrough commands clean in group chat", () => {
+    for (const cmd of ["/new", "/reset", "/cancel", "/stop", "/id"]) {
+      expect(
+        formatDingTalkPrompt(cmd, {
+          isGroup: true,
+          senderName: "张三",
+          groupName: "项目研发群",
+        })
+      ).toBe(cmd);
+    }
   });
 });
 

@@ -57,6 +57,7 @@ export function killProcessTree(proc: Bun.Subprocess): void {
 export interface AgentActorContext {
   channel: "qq" | "dingtalk" | "other";
   isGroup: boolean;
+  groupName?: string;
   userId?: string;
   isOwner?: boolean;
   deliveryTarget?: DeliveryTarget;

@@ -30,6 +30,19 @@ export {
   type DingTalkRobotMessage,
 };
 
+export function formatDingTalkPrompt(
+  rawContent: string,
+  options: { isGroup: boolean; senderName: string; groupName?: string }
+): string {
+  if (!options.isGroup || PASSTHROUGH_COMMANDS.has(rawContent)) {
+    return rawContent;
+  }
+  const groupName = options.groupName?.trim();
+  return groupName
+    ? `[群聊 ${groupName}] [群成员 ${options.senderName}]: ${rawContent}`
+    : `[群成员 ${options.senderName}]: ${rawContent}`;
+}
+
 export interface DingTalkBotOptions {
   clientId: string;
   clientSecret: string;
@@ -260,6 +273,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     userId: string;
     senderName: string;
     isGroup: boolean;
+    groupName?: string;
     isOwner: boolean;
     robotCode: string;
     sessionId: string;
@@ -321,8 +335,11 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     meta: PendingDingTalkMeta,
     batchCount = 1
   ) => {
-    const isCommand = PASSTHROUGH_COMMANDS.has(rawContent);
-    const prompt = meta.isGroup && !isCommand ? `[群成员 ${meta.senderName}]: ${rawContent}` : rawContent;
+    const prompt = formatDingTalkPrompt(rawContent, {
+      isGroup: meta.isGroup,
+      senderName: meta.senderName,
+      groupName: meta.groupName,
+    });
     console.log(
       `${meta.logScope} ${meta.senderName}: ${rawContent}${
         downloadCodes.length > 0 ? ` [${downloadCodes.length} image(s)]` : ""
@@ -342,6 +359,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
         actor: {
           channel: "dingtalk",
           isGroup: meta.isGroup,
+          groupName: meta.groupName,
           userId: meta.userId,
           isOwner: meta.isOwner,
           deliveryTarget: meta.deliveryTarget,
@@ -454,8 +472,9 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       conversationId: data.conversationId,
       isGroup,
     };
+    const groupName = isGroup ? data.conversationTitle?.trim() || undefined : undefined;
     const logScope = isGroup
-      ? `[DingTalk Group ${data.conversationTitle ?? safeGroupId}]`
+      ? `[DingTalk Group ${groupName ?? safeGroupId}]`
       : "[DingTalk C2C]";
 
     if (rawContent === "/id") {
@@ -463,6 +482,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       const lines = isGroup
         ? [
             "当前钉钉群聊投递标识：",
+            ...(groupName ? [`- conversationTitle: \`${groupName}\``] : []),
             `- channelKey: \`${options.channelKey ?? options.clientId}\``,
             `- conversationId: \`${data.conversationId}\``,
             `- robotCode: \`${robotCode}\``,
@@ -510,6 +530,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       userId,
       senderName,
       isGroup,
+      groupName,
       isOwner: Boolean(
         (data.senderStaffId && ownerSet.has(data.senderStaffId)) ||
           (data.senderId && ownerSet.has(data.senderId))
