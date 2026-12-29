@@ -9,6 +9,7 @@ import {
   mentionGate,
   messageFilter,
   quoteRef,
+  type MentionDecision,
   type QQBotInboundMessage,
   type RefEntry,
   type ReplyTarget,
@@ -22,6 +23,7 @@ import { cleanupStaleMedia } from "../dingtalk-api";
 import { MessageBatcher } from "../message-batcher";
 import type { DeliveryTarget } from "../scheduler/types";
 import type { StickerLibrary } from "../stickers";
+import { GroupContextBuffer } from "./qq-group-context";
 import { createQQLogger } from "./qq-logger";
 import {
   QQ_PASSTHROUGH_COMMANDS,
@@ -403,6 +405,7 @@ interface PendingQQMeta {
   isGroup: boolean;
   sessionId: string;
   replyTarget: ReplyTarget;
+  messageIds: string[];
 }
 
 export async function startQQChannel(options: QQChannelOptions): Promise<QQChannelHandle> {
@@ -416,6 +419,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
   const logger = createQQLogger();
   const replyLimiter = new ReplyLimiter();
   const refStore = new MemoryRefIndexStore(1000);
+  const groupContext = new GroupContextBuffer();
   const sessionStore = new FileKVStore({
     dir: options.sessionDir ?? ".qq",
     fileName: `session-${sanitizeQQSessionSegment(label)}.json`,
@@ -469,24 +473,17 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
   });
 
   // 4. Mention gate (must run before contentSanitizer strips <@!appId>)
+  // passthrough=true lets non-mentioned group messages flow into bot.on("message")
+  // so they can populate the group context ring buffer without triggering a reply.
   bot.use(
     mentionGate({
       requireMentionInGroup: true,
+      passthrough: true,
       isImplicitMention: (ctx) => {
         const quote = ctx.state.quote as ResolvedQuote | undefined;
         const entry: RefEntry | undefined =
           quote?.entry ?? (ctx.message.refMsgIdx ? refStore.get(ctx.message.refMsgIdx) : undefined);
         return Boolean(entry?.isBot);
-      },
-      onSkip: (ctx, decision) => {
-        logger.log({
-          type: "inbound_ignored",
-          label,
-          rawEventType: ctx.message.rawEventType,
-          messageId: ctx.message.messageId,
-          reason: `mention_gate:${decision.reason}`,
-          scope: ctx.message.replyTarget.scope,
-        });
       },
     })
   );
@@ -594,16 +591,28 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     rawContent: string,
     imageUrls: string[],
     meta: PendingQQMeta,
-    batchCount = 1
+    batchCount = 1,
+    batchMessageIds?: readonly string[]
   ) => {
-    const prompt = formatQQPrompt(rawContent, meta.isGroup, meta.senderName);
+    const isCommand = QQ_PASSTHROUGH_COMMANDS.has(rawContent);
+    const basePrompt = formatQQPrompt(rawContent, meta.isGroup, meta.senderName);
+    const unreadContext =
+      meta.isGroup && !isCommand
+        ? groupContext.consumeUnreadContext(
+            meta.sessionId,
+            new Set(batchMessageIds ?? meta.messageIds)
+          )
+        : undefined;
+    const prompt = unreadContext ? `${unreadContext}\n\n${basePrompt}` : basePrompt;
     const scopeLabel = meta.isGroup
       ? `[${label} Group ${sanitizeQQSessionSegment(meta.replyTarget.targetId)}]`
       : `[${label} C2C]`;
     console.log(
       `${scopeLabel} ${meta.senderName}: ${rawContent}${
         imageUrls.length > 0 ? ` [${imageUrls.length} image(s)]` : ""
-      }${batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""}`
+      }${unreadContext ? " [+group context]" : ""}${
+        batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""
+      }`
     );
 
     const deliveryTarget: Extract<DeliveryTarget, { channel: "qq" }> = {
@@ -634,6 +643,12 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         },
       });
       await sendReply(meta.sessionId, meta.replyTarget, reply);
+      if (meta.isGroup && !isCommand) {
+        const cleanReply = stickers ? stickers.extract(reply).text : reply;
+        if (cleanReply) {
+          groupContext.recordBotReply(meta.sessionId, cleanReply);
+        }
+      }
     } catch (err) {
       console.error(`${scopeLabel} agent bridge error for ${meta.authorId}:`, err);
       try {
@@ -660,7 +675,14 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     debounceMs: options.debounceMs ?? 1500,
     onFlush: async (_key, items) => {
       const merged = mergeQQBatch(items);
-      await dispatchBatch(merged.rawContent, merged.imageUrls, merged.latest, items.length);
+      const batchMessageIds = items.flatMap((item) => item.meta.messageIds);
+      await dispatchBatch(
+        merged.rawContent,
+        merged.imageUrls,
+        merged.latest,
+        items.length,
+        batchMessageIds
+      );
     },
     onError: (key, err) => {
       console.error(`[${label}] batch flush error for ${key}:`, err);
@@ -674,6 +696,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     }
 
     const quote = ctx.state.quote as ResolvedQuote | undefined;
+    const mention = ctx.state.mention as MentionDecision | undefined;
     const refEntry =
       quote?.entry ?? (msg.refMsgIdx ? refStore.get(msg.refMsgIdx) : undefined);
     const parsed = extractQQInput({ msg, quote, refEntry });
@@ -686,6 +709,26 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       targetId: msg.replyTarget.targetId,
       msgId: msg.replyTarget.msgId,
     };
+    const msgTimestamp = Date.parse(msg.timestamp) || Date.now();
+
+    if (isGroup && mention && !mention.shouldAnswer) {
+      groupContext.record(sessionId, {
+        messageId: msg.messageId,
+        senderId: msg.author.id,
+        senderName,
+        text: parsed.historySummary,
+        timestamp: msgTimestamp,
+      });
+      logger.log({
+        type: "inbound_ignored",
+        label,
+        rawEventType: msg.rawEventType,
+        messageId: msg.messageId,
+        reason: `buffered_group_context:${mention.reason}`,
+        scope,
+      });
+      return;
+    }
 
     const rawContent = resolveQQRawContent(parsed);
     if (rawContent === "/id") {
@@ -711,13 +754,27 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       isGroup,
       sessionId,
       replyTarget,
+      messageIds: [msg.messageId],
     };
 
     const batchKey = `${sessionId}::${msg.author.id}`;
     if (QQ_PASSTHROUGH_COMMANDS.has(rawContent)) {
       batcher.cancel(batchKey);
-      await dispatchBatch(rawContent, [], meta, 1);
+      if (isGroup && (rawContent === "/new" || rawContent === "/reset")) {
+        groupContext.reset(sessionId);
+      }
+      await dispatchBatch(rawContent, [], meta, 1, [msg.messageId]);
       return;
+    }
+
+    if (isGroup) {
+      groupContext.record(sessionId, {
+        messageId: msg.messageId,
+        senderId: msg.author.id,
+        senderName,
+        text: parsed.historySummary,
+        timestamp: msgTimestamp,
+      });
     }
 
     // Defer pure images or bare @-mentions briefly so follow-up text merges in one turn.
