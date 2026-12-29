@@ -34,6 +34,7 @@ stickers/*
 .pi/
 .claude/
 .memory/
+.schedule/
 
 # caches
 .eslintcache
