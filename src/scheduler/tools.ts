@@ -12,7 +12,7 @@ import {
 } from "./rules";
 import type { Scheduler } from "./scheduler";
 import type { ScheduleStore } from "./store";
-import type { ScheduledJob, ScheduleRule } from "./types";
+import type { DeliveryTarget, ScheduledJob, ScheduleRule } from "./types";
 
 const MAX_ACTIVE_CHAT_JOBS_PER_SESSION = 10;
 
@@ -59,6 +59,20 @@ function parseRuleInput(raw: unknown): ScheduleRule {
     };
   }
   throw new Error('schedule.type must be "cron" or "at"');
+}
+
+function sameDeliveryTarget(a: DeliveryTarget, b: DeliveryTarget): boolean {
+  if (a.channel !== b.channel || a.isGroup !== b.isGroup) return false;
+  if (a.channelKey && b.channelKey && a.channelKey !== b.channelKey) return false;
+  if (a.channel === "dingtalk" && b.channel === "dingtalk") {
+    return a.isGroup
+      ? Boolean(a.conversationId && a.conversationId === b.conversationId)
+      : Boolean(a.userId && a.userId === b.userId);
+  }
+  if (a.channel === "qq" && b.channel === "qq") {
+    return Boolean(a.targetId && a.targetId === b.targetId);
+  }
+  return false;
 }
 
 function canMutateJob(job: ScheduledJob, ctx: McpTurnContext): boolean {
@@ -196,8 +210,19 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
         }
         const includeArchived = args.includeArchived === true;
         const jobs = options.store
-          .listJobs({ sessionId: ctx.sessionId })
-          .filter((j) => includeArchived || j.state !== "archived");
+          .listJobs()
+          .filter((j) => {
+            if (!includeArchived && j.state === "archived") return false;
+            if (j.sessionId === ctx.sessionId) return true;
+            if (
+              j.source === "config" &&
+              ctx.deliveryTarget &&
+              j.targets.some((t) => sameDeliveryTarget(t, ctx.deliveryTarget!))
+            ) {
+              return true;
+            }
+            return false;
+          });
 
         if (jobs.length === 0) {
           return "当前会话没有定时任务。";
@@ -207,7 +232,11 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           .map((j) => {
             const tz = j.schedule.type === "cron" ? j.schedule.timezone : DEFAULT_TIMEZONE;
             const nextStr = j.nextRunAt ? formatTs(j.nextRunAt, tz) : "无";
-            return `- (${j.id}) 「${j.name}」 [${j.state}] ${formatScheduleRule(j.schedule)} | 下次：${nextStr} | 最近：${j.lastStatus ?? "未运行"}`;
+            const meta =
+              j.source === "config"
+                ? `${j.state} · 配置/只读 · ${j.taskType}`
+                : `${j.state}`;
+            return `- (${j.id}) 「${j.name}」 [${meta}] ${formatScheduleRule(j.schedule)} | 下次：${nextStr} | 最近：${j.lastStatus ?? "未运行"}`;
           })
           .join("\n");
       },

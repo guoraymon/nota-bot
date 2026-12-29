@@ -59,7 +59,15 @@ describe("schedule MCP tools", () => {
       expect(listRes).toContain(jobId);
 
       // Different session cannot see or delete it.
-      const ctxOtherGroup = makeCtx({ sessionId: "dingtalk-group-g2" });
+      const ctxOtherGroup = makeCtx({
+        sessionId: "dingtalk-group-g2",
+        deliveryTarget: {
+          channel: "dingtalk",
+          channelKey: "main",
+          isGroup: true,
+          conversationId: "cid_g2",
+        },
+      });
       expect(await byName.get("schedule_list")!.handler({}, ctxOtherGroup)).toContain("没有定时任务");
       expect(await byName.get("schedule_delete")!.handler({ id: jobId }, ctxOtherGroup)).toContain("未找到");
 
@@ -113,6 +121,68 @@ describe("schedule MCP tools", () => {
       );
       expect(silentCalled).toBe(true);
       expect(silentRes).toContain("静默");
+    } finally {
+      await scheduler.stop();
+      store.close();
+    }
+  });
+
+  test("schedule_list includes read-only config jobs targeting the current conversation only", async () => {
+    const store = new ScheduleStore({ dbPath: ":memory:" });
+    const delivery = new OutboundDeliveryRegistry();
+    const scheduler = new Scheduler({ store, delivery });
+    const tools = createScheduleTools({ store, scheduler });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    try {
+      store.saveJob({
+        id: "daily-review-king",
+        name: "每日代码审查（老爷后端）",
+        source: "config",
+        taskType: "code_review",
+        taskConfig: {},
+        targets: [
+          {
+            channel: "dingtalk",
+            channelKey: "main",
+            isGroup: true,
+            conversationId: "cid_g1",
+          },
+        ],
+        schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
+        timeoutMs: 600_000,
+        state: "active",
+        nextRunAt: Date.parse("2026-12-30T01:30:00Z"),
+        consecutiveFailures: 0,
+        createdAt: Date.now(),
+        updatedAt: Date.now(),
+      });
+
+      const inTargetGroup = await byName.get("schedule_list")!.handler({}, makeCtx());
+      expect(inTargetGroup).toContain("daily-review-king");
+      expect(inTargetGroup).toContain("配置/只读");
+      expect(inTargetGroup).toContain("code_review");
+
+      // Config jobs cannot be deleted from chat.
+      const delRes = await byName.get("schedule_delete")!.handler(
+        { id: "daily-review-king" },
+        makeCtx()
+      );
+      expect(delRes).toContain("未找到");
+
+      // Unrelated group must not see it.
+      const inOtherGroup = await byName.get("schedule_list")!.handler(
+        {},
+        makeCtx({
+          sessionId: "dingtalk-group-g2",
+          deliveryTarget: {
+            channel: "dingtalk",
+            channelKey: "main",
+            isGroup: true,
+            conversationId: "cid_g2",
+          },
+        })
+      );
+      expect(inOtherGroup).toContain("没有定时任务");
     } finally {
       await scheduler.stop();
       store.close();
