@@ -22,11 +22,13 @@ import {
   DEFAULT_QQ_BARE_MENTION_PROMPT,
   DEFAULT_QQ_IMAGE_ONLY_PROMPT,
   MAX_QQ_IMAGES_PER_BATCH,
+  detectQQImageFormat,
   extractQQInput,
   mergeQQBatch,
   mergeQQImageUrls,
   normalizeQQMentions,
   resolveQQRawContent,
+  saveNormalizedQQImage,
   stripQQBotMentions,
 } from "./qq-parser";
 
@@ -431,6 +433,112 @@ describe("extractQQInput & batch helpers", () => {
     expect(bare.text).toBe("");
     expect(bare.isMediaOnly).toBe(true);
     expect(resolveQQRawContent(bare)).toBe(DEFAULT_QQ_BARE_MENTION_PROMPT);
+  });
+
+  test("extractQQInput strips empty unknown face placeholder only when paired with an image attachment", () => {
+    const stickerOnly = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "【表情: 未知表情】",
+        attachments: [{ content_type: "image/gif", url: "//cdn.example.com/meme.gif", filename: "meme.gif" }],
+      },
+    });
+    expect(stickerOnly.text).toBe("");
+    expect(stickerOnly.isMediaOnly).toBe(true);
+    expect(stickerOnly.historySummary).toBe("[表情包]");
+    expect(stickerOnly.imageUrls).toEqual(["https://cdn.example.com/meme.gif"]);
+
+    const textWithSticker = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "哈哈哈 【表情: 未知表情】",
+        attachments: [{ content_type: "image/webp", url: "https://cdn.example.com/s.webp" }],
+      },
+    });
+    expect(textWithSticker.text).toBe("哈哈哈");
+    expect(textWithSticker.isMediaOnly).toBe(false);
+    expect(textWithSticker.historySummary).toBe("哈哈哈 [表情包]");
+
+    const placeholderWithoutImage = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "【表情: 未知表情】",
+      },
+    });
+    expect(placeholderWithoutImage.text).toBe("【表情: 未知表情】");
+    expect(placeholderWithoutImage.isMediaOnly).toBe(false);
+  });
+
+  test("detectQQImageFormat detects JPEG, PNG, APNG, GIF, WebP, BMP, and unknown", () => {
+    expect(detectQQImageFormat(new Uint8Array([0xff, 0xd8, 0xff, 0xe0]))).toBe("jpeg");
+    expect(
+      detectQQImageFormat(
+        new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52])
+      )
+    ).toBe("png");
+    const apng = new Uint8Array([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+      0, 0, 0, 0, 0x61, 0x63, 0x54, 0x4c, 0, 0, 0, 0,
+    ]);
+    expect(detectQQImageFormat(apng)).toBe("apng");
+    expect(detectQQImageFormat(new TextEncoder().encode("GIF89a\x01\x00"))).toBe("gif");
+    expect(detectQQImageFormat(new TextEncoder().encode("RIFF\x00\x00\x00\x00WEBP"))).toBe("webp");
+    expect(detectQQImageFormat(new Uint8Array([0x42, 0x4d, 0, 0]))).toBe("bmp");
+    expect(detectQQImageFormat(new TextEncoder().encode("<html>err</html>"))).toBe("unknown");
+  });
+
+  test("saveNormalizedQQImage writes static formats directly, rejects bad payloads, and normalizes GIF to PNG", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "qq-img-norm-"));
+    try {
+      const pngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0, 0, 0, 13, 0x49, 0x48, 0x44, 0x52,
+      ]);
+      const pngPath = await saveNormalizedQQImage(pngBytes, { dir, ffmpegBin: null });
+      expect(pngPath.endsWith(".png")).toBe(true);
+
+      const jpgBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]);
+      const jpgPath = await saveNormalizedQQImage(jpgBytes, { dir, ffmpegBin: null });
+      expect(jpgPath.endsWith(".jpg")).toBe(true);
+
+      await expect(saveNormalizedQQImage(new Uint8Array(0), { dir, ffmpegBin: null })).rejects.toThrow(
+        "empty"
+      );
+      await expect(
+        saveNormalizedQQImage(new TextEncoder().encode("<html>404</html>"), {
+          dir,
+          contentType: "text/html",
+          ffmpegBin: null,
+        })
+      ).rejects.toThrow("not an image");
+
+      const gifBytes = new Uint8Array(
+        Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64")
+      );
+      const gifFallbackPath = await saveNormalizedQQImage(gifBytes, { dir, ffmpegBin: null });
+      expect(gifFallbackPath.endsWith(".gif")).toBe(true);
+
+      const apngBytes = new Uint8Array([
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0, 0, 0, 0, 0x61, 0x63, 0x54, 0x4c, 0, 0, 0, 0,
+      ]);
+      await expect(saveNormalizedQQImage(apngBytes, { dir, ffmpegBin: null })).rejects.toThrow(
+        "ffmpeg"
+      );
+
+      if (Bun.which("ffmpeg")) {
+        const convertedPath = await saveNormalizedQQImage(gifBytes, {
+          dir,
+          contentType: "image/gif",
+        });
+        expect(convertedPath.endsWith(".png")).toBe(true);
+        const convertedBytes = new Uint8Array(readFileSync(convertedPath));
+        expect(detectQQImageFormat(convertedBytes)).toBe("png");
+        expect(readdirSync(dir).some((name) => name.includes("-raw"))).toBe(false);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("mergeQQImageUrls orders background before current, deduplicates, and caps with current priority", () => {

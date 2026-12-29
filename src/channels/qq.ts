@@ -533,6 +533,17 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       authorName: msg.author.name,
       content: msg.content,
       attachmentCount: msg.attachments?.length ?? 0,
+      ...(msg.attachments && msg.attachments.length > 0
+        ? {
+            attachments: msg.attachments.map((att) => ({
+              contentType: att.content_type,
+              filename: att.filename,
+              width: att.width,
+              height: att.height,
+              size: att.size,
+            })),
+          }
+        : {}),
       hasQuote: Boolean(msg.refMsgIdx || msg.msgElements?.length),
       mentionsCount: msg.mentions?.length ?? 0,
     });

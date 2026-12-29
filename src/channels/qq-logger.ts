@@ -13,6 +13,13 @@ export type QQLogEvent =
       authorName?: string;
       content: string;
       attachmentCount: number;
+      attachments?: Array<{
+        contentType?: string;
+        filename?: string;
+        width?: number;
+        height?: number;
+        size?: number;
+      }>;
       hasQuote: boolean;
       mentionsCount: number;
     }
