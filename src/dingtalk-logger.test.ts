@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDingTalkLogger, redactWebhookUrl, sanitizeInboundPayload } from "./dingtalk-logger";
@@ -72,5 +72,23 @@ describe("dingtalk-logger", () => {
     expect(lines[1].type).toBe("outbound_webhook");
     expect(lines[1].status).toBe(200);
     expect(lines[1].responseBody).toBe('{"errcode":0,"errmsg":"ok"}');
+  });
+
+  it("prunes daily JSONL logs older than retentionDays", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-bot-dtlog-"));
+    tempDirs.push(dir);
+    writeFileSync(join(dir, "dingtalk-2026-12-01.jsonl"), "{}\n", "utf8");
+    writeFileSync(join(dir, "dingtalk-2026-12-20.jsonl"), "{}\n", "utf8");
+    const fixedDate = new Date(2026, 11, 29, 10, 0, 0, 0);
+    const logger = createDingTalkLogger(dir, () => fixedDate, 14);
+
+    logger.log({
+      type: "inbound_ignored",
+      reason: "test",
+    });
+
+    expect(existsSync(join(dir, "dingtalk-2026-12-01.jsonl"))).toBe(false);
+    expect(existsSync(join(dir, "dingtalk-2026-12-20.jsonl"))).toBe(true);
+    expect(existsSync(join(dir, "dingtalk-2026-12-29.jsonl"))).toBe(true);
   });
 });

@@ -179,4 +179,28 @@ describe("SessionHistoryReader", () => {
     expect(stats.bySource).toEqual({ pi: 1, claude: 1 });
     expect(stats.byChannel).toEqual({ qq: 0, dingtalk: 1, task: 1, other: 0 });
   });
+
+  test("invalidates cached session summary when a jsonl file grows", () => {
+    const piFile = join(piDir, "cached.jsonl");
+    const line1 = JSON.stringify({ type: "session", id: "dingtalk-c2c-cache", timestamp: "2026-12-28T01:00:00.000Z" });
+    const line2 = JSON.stringify({
+      type: "message",
+      id: "m1",
+      timestamp: "2026-12-28T01:00:01.000Z",
+      message: { role: "user", content: [{ type: "text", text: "first" }] },
+    });
+    writeFileSync(piFile, `${line1}\n${line2}\n`, "utf8");
+
+    const reader = new SessionHistoryReader({ piSessionDir: piDir, claudeProjectDir: claudeDir });
+    expect(reader.listSessions().sessions[0]?.messageCount).toBe(1);
+
+    const line3 = JSON.stringify({
+      type: "message",
+      id: "m2",
+      timestamp: "2026-12-28T01:00:02.000Z",
+      message: { role: "assistant", content: [{ type: "text", text: "second" }] },
+    });
+    writeFileSync(piFile, `${line1}\n${line2}\n${line3}\n`, "utf8");
+    expect(reader.listSessions().sessions[0]?.messageCount).toBe(2);
+  });
 });

@@ -407,10 +407,18 @@ function parseClaudeFile(filePath: string, uuidToSessionId: Map<string, string>)
   };
 }
 
+interface CachedSummaryEntry {
+  mtimeMs: number;
+  size: number;
+  mapMtimeMs?: number;
+  summary?: SessionSummary;
+}
+
 export class SessionHistoryReader {
   private readonly piSessionDir: string;
   private readonly claudeProjectDir: string;
   private readonly claudeSessionsMapPath: string;
+  private readonly summaryCache = new Map<string, CachedSummaryEntry>();
 
   constructor(options: SessionHistoryReaderOptions = {}) {
     const home = options.homeDir ?? homedir();
@@ -462,26 +470,83 @@ export class SessionHistoryReader {
     }
   }
 
+  private getFileMtime(filePath: string): number | undefined {
+    try {
+      return statSync(filePath).mtimeMs;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private loadCachedSummary(
+    filePath: string,
+    source: HistorySource,
+    uuidMap: Map<string, string> | undefined,
+    mapMtimeMs: number | undefined
+  ): SessionSummary | undefined {
+    let stat: { mtimeMs: number; size: number };
+    try {
+      stat = statSync(filePath);
+    } catch {
+      this.summaryCache.delete(filePath);
+      return undefined;
+    }
+    const cached = this.summaryCache.get(filePath);
+    if (
+      cached &&
+      cached.mtimeMs === stat.mtimeMs &&
+      cached.size === stat.size &&
+      cached.mapMtimeMs === mapMtimeMs
+    ) {
+      return cached.summary;
+    }
+
+    const detail =
+      source === "pi"
+        ? parsePiFile(filePath)
+        : parseClaudeFile(filePath, uuidMap ?? new Map<string, string>());
+    const summary = detail
+      ? (({ messages: _messages, ...rest }) => rest)(detail)
+      : undefined;
+    this.summaryCache.set(filePath, {
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+      mapMtimeMs,
+      summary,
+    });
+    return summary;
+  }
+
   private loadAllSessions(sourceFilter?: HistorySource): SessionSummary[] {
     const summaries: SessionSummary[] = [];
+    const seen = new Set<string>();
 
     if (!sourceFilter || sourceFilter === "pi") {
       for (const filePath of this.listJsonlFiles(this.piSessionDir)) {
-        const detail = parsePiFile(filePath);
-        if (detail) {
-          const { messages: _messages, ...summary } = detail;
+        seen.add(filePath);
+        const summary = this.loadCachedSummary(filePath, "pi", undefined, undefined);
+        if (summary) {
           summaries.push(summary);
         }
       }
     }
 
     if (!sourceFilter || sourceFilter === "claude") {
+      const mapMtimeMs = this.getFileMtime(this.claudeSessionsMapPath);
       const uuidMap = this.loadClaudeUuidMap();
       for (const filePath of this.listJsonlFiles(this.claudeProjectDir)) {
-        const detail = parseClaudeFile(filePath, uuidMap);
-        if (detail) {
-          const { messages: _messages, ...summary } = detail;
+        seen.add(filePath);
+        const summary = this.loadCachedSummary(filePath, "claude", uuidMap, mapMtimeMs);
+        if (summary) {
           summaries.push(summary);
+        }
+      }
+    }
+
+    if (!sourceFilter) {
+      for (const key of this.summaryCache.keys()) {
+        if (!seen.has(key)) {
+          this.summaryCache.delete(key);
         }
       }
     }

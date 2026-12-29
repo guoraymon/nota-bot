@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 
 export type DingTalkLogEvent =
@@ -107,8 +107,33 @@ export function sanitizeInboundPayload(data: unknown): unknown {
   return record;
 }
 
-export function createDingTalkLogger(logDir = "logs", nowProvider: () => Date = () => new Date()): DingTalkLogger {
+const LOG_FILENAME_RE = /^dingtalk-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+
+function pruneOldLogs(logDir: string, now: Date, retentionDays: number): void {
+  if (retentionDays <= 0) return;
+  const cutoffMs = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - retentionDays * 86_400_000;
+  try {
+    for (const entry of readdirSync(logDir)) {
+      const match = LOG_FILENAME_RE.exec(entry);
+      if (!match) continue;
+      const [y, m, d] = match[1]!.split("-").map(Number);
+      const fileDayMs = Date.UTC(y!, m! - 1, d!);
+      if (fileDayMs < cutoffMs) {
+        rmSync(join(logDir, entry), { force: true });
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+export function createDingTalkLogger(
+  logDir = "logs",
+  nowProvider: () => Date = () => new Date(),
+  retentionDays = 14
+): DingTalkLogger {
   let dirReady = false;
+  let lastPrunedDate: string | undefined;
 
   return {
     log(event: DingTalkLogEvent): void {
@@ -118,7 +143,12 @@ export function createDingTalkLogger(logDir = "logs", nowProvider: () => Date = 
           dirReady = true;
         }
         const now = nowProvider();
-        const filePath = join(logDir, `dingtalk-${formatLocalDate(now)}.jsonl`);
+        const dateKey = formatLocalDate(now);
+        if (lastPrunedDate !== dateKey) {
+          pruneOldLogs(logDir, now, retentionDays);
+          lastPrunedDate = dateKey;
+        }
+        const filePath = join(logDir, `dingtalk-${dateKey}.jsonl`);
         const record = {
           ts: formatLocalTimestamp(now),
           ...event,

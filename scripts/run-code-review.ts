@@ -4,13 +4,14 @@ import { loadConfig } from "../src/config";
 import { OutboundDeliveryRegistry } from "../src/delivery";
 import { startDingTalkBot } from "../src/dingtalk";
 import { SafetyGuard } from "../src/safety";
+import { HYBRID_SUBTASK_PROMPT } from "../src/prompts";
 import { ScheduleStore } from "../src/scheduler/store";
+import { DEFAULT_TIMEZONE } from "../src/scheduler/rules";
 import {
-  createCodeReviewHandler,
+  runCodeReview,
   validateCodeReviewConfig,
   type CodeReviewState,
 } from "../src/tasks/code-review";
-import type { ScheduledJob, ScheduledRun, TaskExecutionContext } from "../src/scheduler/types";
 
 const args = process.argv.slice(2);
 const readFlagValue = (flag: string): string | undefined => {
@@ -63,46 +64,13 @@ const claude = new ClaudeBridge({
   timeoutMs: spec.timeoutMs ?? config.claude?.timeoutMs,
   maxTurns: config.claude?.maxTurns,
   safety,
+  workspacePrompt: HYBRID_SUBTASK_PROMPT,
 });
 
 const store = new ScheduleStore();
 const existingJob = store.getJob(spec.id);
-let state = existingJob?.stateData as CodeReviewState | undefined;
-
-const fakeJob: ScheduledJob = existingJob ?? {
-  id: spec.id,
-  name: spec.name,
-  source: "config",
-  taskType: "code_review",
-  taskConfig: spec.config,
-  targets: spec.targets,
-  schedule: spec.schedule,
-  timeoutMs: spec.timeoutMs ?? 600_000,
-  state: "active",
-  consecutiveFailures: 0,
-  createdAt: Date.now(),
-  updatedAt: Date.now(),
-};
-const fakeRun: ScheduledRun = {
-  id: `manual_${Date.now()}`,
-  jobId: spec.id,
-  trigger: "manual",
-  scheduledAt: Date.now(),
-  status: "running",
-};
-
-const ctx: TaskExecutionContext = {
-  job: fakeJob,
-  run: fakeRun,
-  signal: new AbortController().signal,
-  getState: <T>() => state as T | undefined,
-  setState: <T>(val: T) => {
-    state = val as CodeReviewState;
-    if (!dryRun && !isManualOverride && existingJob) {
-      store.updateJobStateData(spec.id, val);
-    }
-  },
-};
+const state = existingJob?.stateData as CodeReviewState | undefined;
+const timeZone = spec.schedule.type === "cron" ? spec.schedule.timezone : DEFAULT_TIMEZONE;
 
 try {
   const flags = [
@@ -114,8 +82,17 @@ try {
     .join(", ");
   const startedAt = Date.now();
   console.log(`[review] running "${spec.name}" (${spec.id})${flags ? ` [${flags}]` : ""}...`);
-  const handler = createCodeReviewHandler({
+  const result = await runCodeReview(reviewCfg, {
     agent: claude,
+    jobKey: spec.id,
+    runId: `manual_${Date.now()}`,
+    timeZone,
+    lastReviewedSha: state?.lastReviewedSha,
+    onUpdateState: (val) => {
+      if (!dryRun && !isManualOverride && existingJob) {
+        store.updateJobStateData(spec.id, val);
+      }
+    },
     date: dateOverride,
     range: rangeOverride,
     onPrepared: verbose
@@ -132,7 +109,6 @@ try {
         }
       : undefined,
   });
-  const result = await handler.execute(reviewCfg, ctx);
   const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
 
   if (result.silent || !result.output) {

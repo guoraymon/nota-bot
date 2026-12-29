@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { killProcessTree, type AgentBridge } from "../agent-bridge";
 import type { McpToolDefinition } from "../mcp/host-tool-server";
 import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_TIMEZONE } from "../scheduler/rules";
-import type { ScheduledJob, ScheduledRun, TaskExecutionContext, TaskExecutionResult, TaskHandler } from "../scheduler/types";
+import type { TaskExecutionContext, TaskExecutionResult, TaskHandler } from "../scheduler/types";
 
 export interface CodeReviewTaskConfig {
   readonly repoName: string;
@@ -583,86 +583,123 @@ export interface CodeReviewHandlerOptions {
   readonly onPrepared?: (data: CodeReviewPreparedData) => void;
 }
 
-export function createCodeReviewHandler(options: CodeReviewHandlerOptions): TaskHandler<CodeReviewTaskConfig> {
+export interface RunCodeReviewOptions {
+  readonly agent: AgentBridge;
+  readonly jobKey: string;
+  readonly runId: string;
+  readonly timeZone?: string;
+  readonly lastReviewedSha?: string;
+  readonly onUpdateState?: (state: CodeReviewState) => void;
+  readonly signal?: AbortSignal;
+  readonly clock?: () => number;
+  readonly skipFetch?: boolean;
+  readonly date?: string;
+  readonly range?: string;
+  readonly worktreeRoot?: string;
+  readonly onPrepared?: (data: CodeReviewPreparedData) => void;
+}
+
+export async function runCodeReview(
+  config: CodeReviewTaskConfig,
+  options: RunCodeReviewOptions
+): Promise<TaskExecutionResult> {
   const clock = options.clock ?? (() => Date.now());
+  const timeZone = options.timeZone ?? DEFAULT_TIMEZONE;
   const isManualOverride = Boolean(options.date?.trim() || options.range?.trim());
 
+  const prepared = await prepareCodeReviewData(config, {
+    timeZone,
+    lastReviewedSha: options.lastReviewedSha,
+    now: clock(),
+    signal: options.signal,
+    skipFetch: options.skipFetch,
+    date: options.date,
+    range: options.range,
+  });
+
+  if ("empty" in prepared) {
+    if (!isManualOverride && config.rangeMode === "watermark") {
+      options.onUpdateState?.({
+        lastReviewedSha: prepared.headSha,
+        lastReviewedAt: clock(),
+      });
+    }
+    const summary =
+      prepared.emptyReason === "excluded_only"
+        ? `${config.repoName} (${prepared.rangeLabel}): ${prepared.commitCount} 个提交仅涉及已排除文件，跳过审查`
+        : `${config.repoName} (${prepared.rangeLabel}): 无新增提交`;
+    if (!config.notifyOnEmpty) {
+      return { silent: true, summary };
+    }
+    return {
+      output: `### 代码审查 · ${config.repoName}\n- 分支：\`${config.remote}/${config.branch}\`\n- 范围：\`${prepared.rangeLabel}\`\n- 结果：${prepared.emptyReason === "excluded_only" ? `${prepared.commitCount} 个提交仅涉及已排除文件` : "无新增提交"}，跳过本次审查。`,
+      summary,
+    };
+  }
+
+  options.onPrepared?.(prepared);
+
+  const prompt = buildCodeReviewPrompt(config, prepared);
+  const worktreeRoot = options.worktreeRoot ?? DEFAULT_WORKTREE_ROOT;
+  const report = await withPersistentWorktree(
+    config.repoPath,
+    options.jobKey,
+    prepared.targetSha,
+    worktreeRoot,
+    options.signal,
+    (worktreeDir) =>
+      options.agent.ask(`code-review-${options.jobKey}-${options.runId}`, prompt, {
+        ephemeral: true,
+        cwd: worktreeDir,
+        allowedTools: CODE_REVIEW_ALLOWED_TOOLS,
+        signal: options.signal,
+      })
+  );
+
+  if (!isManualOverride && config.rangeMode === "watermark") {
+    options.onUpdateState?.({
+      lastReviewedSha: prepared.headSha,
+      lastReviewedAt: clock(),
+    });
+  }
+
+  if (isNoCriticalIssuesReport(report)) {
+    return {
+      silent: true,
+      summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交，未发现严重问题`,
+    };
+  }
+
+  const header = `### 代码审查风险提示 · ${config.repoName} (\`${config.remote}/${config.branch}\`)\n> 范围：\`${prepared.rangeLabel}\` · 提交数：${prepared.commits.length}`;
+  const output = report.startsWith("###") ? report : `${header}\n\n${report}`;
+  return {
+    output,
+    summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交`,
+  };
+}
+
+export function createCodeReviewHandler(options: CodeReviewHandlerOptions): TaskHandler<CodeReviewTaskConfig> {
   return {
     type: "code_review",
     validateConfig: validateCodeReviewConfig,
     async execute(config: CodeReviewTaskConfig, ctx: TaskExecutionContext): Promise<TaskExecutionResult> {
       const timeZone = ctx.job.schedule.type === "cron" ? ctx.job.schedule.timezone : DEFAULT_TIMEZONE;
       const state = ctx.getState<CodeReviewState>();
-
-      const prepared = await prepareCodeReviewData(config, {
+      return await runCodeReview(config, {
+        agent: options.agent,
+        jobKey: ctx.job.id,
+        runId: ctx.run.id,
         timeZone,
         lastReviewedSha: state?.lastReviewedSha,
-        now: clock(),
+        onUpdateState: (next) => ctx.setState<CodeReviewState>(next),
         signal: ctx.signal,
+        clock: options.clock,
         skipFetch: options.skipFetch,
         date: options.date,
         range: options.range,
+        worktreeRoot: options.worktreeRoot,
+        onPrepared: options.onPrepared,
       });
-
-      if ("empty" in prepared) {
-        if (!isManualOverride && config.rangeMode === "watermark") {
-          ctx.setState<CodeReviewState>({
-            lastReviewedSha: prepared.headSha,
-            lastReviewedAt: clock(),
-          });
-        }
-        const summary =
-          prepared.emptyReason === "excluded_only"
-            ? `${config.repoName} (${prepared.rangeLabel}): ${prepared.commitCount} 个提交仅涉及已排除文件，跳过审查`
-            : `${config.repoName} (${prepared.rangeLabel}): 无新增提交`;
-        if (!config.notifyOnEmpty) {
-          return { silent: true, summary };
-        }
-        return {
-          output: `### 代码审查 · ${config.repoName}\n- 分支：\`${config.remote}/${config.branch}\`\n- 范围：\`${prepared.rangeLabel}\`\n- 结果：${prepared.emptyReason === "excluded_only" ? `${prepared.commitCount} 个提交仅涉及已排除文件` : "无新增提交"}，跳过本次审查。`,
-          summary,
-        };
-      }
-
-      options.onPrepared?.(prepared);
-
-      const prompt = buildCodeReviewPrompt(config, prepared);
-      const worktreeRoot = options.worktreeRoot ?? DEFAULT_WORKTREE_ROOT;
-      const report = await withPersistentWorktree(
-        config.repoPath,
-        ctx.job.id,
-        prepared.targetSha,
-        worktreeRoot,
-        ctx.signal,
-        (worktreeDir) =>
-          options.agent.ask(`code-review-${ctx.job.id}-${ctx.run.id}`, prompt, {
-            ephemeral: true,
-            cwd: worktreeDir,
-            allowedTools: CODE_REVIEW_ALLOWED_TOOLS,
-            signal: ctx.signal,
-          })
-      );
-
-      if (!isManualOverride && config.rangeMode === "watermark") {
-        ctx.setState<CodeReviewState>({
-          lastReviewedSha: prepared.headSha,
-          lastReviewedAt: clock(),
-        });
-      }
-
-      if (isNoCriticalIssuesReport(report)) {
-        return {
-          silent: true,
-          summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交，未发现严重问题`,
-        };
-      }
-
-      const header = `### 代码审查风险提示 · ${config.repoName} (\`${config.remote}/${config.branch}\`)\n> 范围：\`${prepared.rangeLabel}\` · 提交数：${prepared.commits.length}`;
-      const output = report.startsWith("###") ? report : `${header}\n\n${report}`;
-      return {
-        output,
-        summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交`,
-      };
     },
   };
 }
@@ -792,48 +829,18 @@ export function createCodeReviewTool(options: CodeReviewToolOptions): McpToolDef
             }, timeoutMs)
           : undefined;
 
-      const fakeJob: ScheduledJob = {
-        id: target.id,
-        name: target.name,
-        source: "config",
-        taskType: "code_review",
-        taskConfig: {},
-        targets: [],
-        schedule: { type: "cron", expr: "30 9 * * *", timezone: timeZone },
-        timeoutMs,
-        state: "active",
-        consecutiveFailures: 0,
-        createdAt: clock(),
-        updatedAt: clock(),
-      };
-      const fakeRun: ScheduledRun = {
-        id: `chat_${clock()}`,
-        jobId: target.id,
-        trigger: "manual",
-        scheduledAt: clock(),
-        status: "running",
-      };
-      const execCtx: TaskExecutionContext = {
-        job: fakeJob,
-        run: fakeRun,
-        signal: controller.signal,
-        getState: () => undefined,
-        setState: () => {
-          // On-demand chat review never modifies scheduled job watermarks.
-        },
-      };
-
-      const handler = createCodeReviewHandler({
+      void runCodeReview(target.config, {
         agent: options.agent,
+        jobKey: target.id,
+        runId: `chat_${clock()}`,
+        timeZone,
+        signal: controller.signal,
         clock: options.clock,
         skipFetch: options.skipFetch,
         date: rawRange ? undefined : effectiveDate,
         range: rawRange,
         worktreeRoot: options.worktreeRoot,
-      });
-
-      void handler
-        .execute(target.config, execCtx)
+      })
         .then(async (result) => {
           if (result.silent || !result.output) {
             await onProgress(
