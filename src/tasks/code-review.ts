@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { join, resolve } from "node:path";
 import type { AgentBridge } from "../agent-bridge";
 import type { McpToolDefinition } from "../mcp/host-tool-server";
 import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_TIMEZONE } from "../scheduler/rules";
@@ -35,6 +36,7 @@ const DEFAULT_EXCLUDE_PATTERNS: readonly string[] = [
   "bun.lock",
   "pnpm-lock.yaml",
   "yarn.lock",
+  "composer.lock",
   "go.sum",
   "*.min.js",
   "*.min.css",
@@ -42,8 +44,15 @@ const DEFAULT_EXCLUDE_PATTERNS: readonly string[] = [
   "*.map",
 ];
 
+const CODE_REVIEW_ALLOWED_TOOLS: readonly string[] = ["Read", "Grep", "Glob"];
+
 const DEFAULT_MAX_DIFF_BYTES = 80_000;
 const GIT_TIMEOUT_MS = 30_000;
+const WORKTREE_ADD_TIMEOUT_MS = 180_000;
+const WORKTREE_CHECKOUT_TIMEOUT_MS = 60_000;
+const DEFAULT_WORKTREE_ROOT = resolve(".schedule", "worktrees");
+
+const worktreeQueues = new Map<string, Promise<unknown>>();
 
 export function validateCodeReviewConfig(raw: unknown): CodeReviewTaskConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
@@ -70,9 +79,10 @@ export function validateCodeReviewConfig(raw: unknown): CodeReviewTaskConfig {
       ? Math.floor(obj.maxDiffBytes)
       : DEFAULT_MAX_DIFF_BYTES;
 
-  const excludePatterns = Array.isArray(obj.excludePatterns)
+  const extraExcludes = Array.isArray(obj.excludePatterns)
     ? obj.excludePatterns.filter((p): p is string => typeof p === "string" && p.trim().length > 0)
-    : [...DEFAULT_EXCLUDE_PATTERNS];
+    : [];
+  const excludePatterns = Array.from(new Set([...DEFAULT_EXCLUDE_PATTERNS, ...extraExcludes]));
 
   const focusPrompt = typeof obj.focusPrompt === "string" && obj.focusPrompt.trim() ? obj.focusPrompt.trim() : undefined;
 
@@ -221,7 +231,7 @@ function parseCommitLog(output: string): CommitInfo[] {
 }
 
 function buildExcludePathspecs(patterns: readonly string[]): string[] {
-  return patterns.map((p) => `:(exclude)${p}`);
+  return patterns.map((p) => (p.includes("/") ? `:(glob,exclude)${p}` : `:(exclude)${p}`));
 }
 
 function truncateUtf8Bytes(text: string, maxBytes: number): { text: string; truncated: boolean } {
@@ -240,11 +250,20 @@ function truncateUtf8Bytes(text: string, maxBytes: number): { text: string; trun
 
 export interface CodeReviewPreparedData {
   readonly headSha: string;
+  readonly targetSha: string;
   readonly rangeLabel: string;
   readonly commits: readonly CommitInfo[];
   readonly stat: string;
   readonly diff: string;
   readonly diffTruncated: boolean;
+}
+
+export interface CodeReviewEmptyResult {
+  readonly empty: true;
+  readonly emptyReason: "no_commits" | "excluded_only";
+  readonly headSha: string;
+  readonly rangeLabel: string;
+  readonly commitCount: number;
 }
 
 export async function prepareCodeReviewData(
@@ -258,7 +277,7 @@ export async function prepareCodeReviewData(
     date?: string;
     range?: string;
   }
-): Promise<CodeReviewPreparedData | { empty: true; headSha: string; rangeLabel: string }> {
+): Promise<CodeReviewPreparedData | CodeReviewEmptyResult> {
   const ref = `${config.remote}/${config.branch}`;
 
   if (!options.skipFetch) {
@@ -302,8 +321,10 @@ export async function prepareCodeReviewData(
     if (options.lastReviewedSha === headSha) {
       return {
         empty: true,
+        emptyReason: "no_commits",
         headSha,
         rangeLabel: `${options.lastReviewedSha.slice(0, 8)}..${headSha.slice(0, 8)}`,
+        commitCount: 0,
       };
     }
     const checkOld = await runGit(
@@ -337,7 +358,13 @@ export async function prepareCodeReviewData(
 
   const commits = parseCommitLog(logRes.stdout);
   if (commits.length === 0) {
-    return { empty: true, headSha, rangeLabel };
+    return {
+      empty: true,
+      emptyReason: "no_commits",
+      headSha,
+      rangeLabel,
+      commitCount: 0,
+    };
   }
 
   const pathspecs = [".", ...buildExcludePathspecs(config.excludePatterns)];
@@ -372,15 +399,97 @@ export async function prepareCodeReviewData(
     }
   }
 
+  if (!rawDiff.trim()) {
+    return {
+      empty: true,
+      emptyReason: "excluded_only",
+      headSha,
+      rangeLabel,
+      commitCount: commits.length,
+    };
+  }
+
+  const targetSha = commits[0]!.hash;
   const { text: diff, truncated: diffTruncated } = truncateUtf8Bytes(rawDiff, config.maxDiffBytes);
   return {
     headSha,
+    targetSha,
     rangeLabel,
     commits,
     stat,
     diff,
     diffTruncated,
   };
+}
+
+function sanitizeWorktreeKey(key: string): string {
+  return key.replace(/[^a-zA-Z0-9_-]/g, "_").replace(/^_+|_+$/g, "") || "default";
+}
+
+async function withPersistentWorktree<T>(
+  repoPath: string,
+  jobKey: string,
+  targetSha: string,
+  worktreeRoot: string,
+  signal: AbortSignal | undefined,
+  fn: (worktreeDir: string) => Promise<T>
+): Promise<T> {
+  const worktreeDir = resolve(worktreeRoot, sanitizeWorktreeKey(jobKey));
+  const prev = worktreeQueues.get(worktreeDir) ?? Promise.resolve();
+
+  const runTask = async (): Promise<T> => {
+    let valid = false;
+    if (existsSync(worktreeDir)) {
+      const check = await runGit(worktreeDir, ["rev-parse", "--is-inside-work-tree"], signal);
+      valid = check.exitCode === 0 && check.stdout.trim() === "true";
+    }
+
+    if (!valid) {
+      mkdirSync(worktreeRoot, { recursive: true });
+      if (existsSync(worktreeDir)) {
+        rmSync(worktreeDir, { recursive: true, force: true });
+      }
+      await runGit(repoPath, ["worktree", "prune"], signal);
+      const addRes = await runGit(
+        repoPath,
+        ["worktree", "add", "--detach", worktreeDir, targetSha],
+        signal,
+        WORKTREE_ADD_TIMEOUT_MS
+      );
+      if (addRes.exitCode !== 0) {
+        throw new Error(
+          `git worktree add failed for ${targetSha}: ${addRes.stderr.trim() || addRes.stdout.trim()}`
+        );
+      }
+    } else {
+      const checkoutRes = await runGit(
+        worktreeDir,
+        ["checkout", "--detach", "--force", targetSha],
+        signal,
+        WORKTREE_CHECKOUT_TIMEOUT_MS
+      );
+      if (checkoutRes.exitCode !== 0) {
+        throw new Error(
+          `git checkout failed for ${targetSha}: ${checkoutRes.stderr.trim() || checkoutRes.stdout.trim()}`
+        );
+      }
+      await runGit(worktreeDir, ["clean", "-fd"], signal, WORKTREE_CHECKOUT_TIMEOUT_MS);
+    }
+
+    return await fn(worktreeDir);
+  };
+
+  const task = prev.catch(() => undefined).then(runTask);
+  worktreeQueues.set(worktreeDir, task);
+  task
+    .finally(() => {
+      if (worktreeQueues.get(worktreeDir) === task) {
+        worktreeQueues.delete(worktreeDir);
+      }
+    })
+    .catch(() => undefined);
+
+  return task;
 }
 
 export const NO_CRITICAL_ISSUES_MARKER = "NO_CRITICAL_ISSUES";
@@ -412,7 +521,7 @@ export function buildCodeReviewPrompt(config: CodeReviewTaskConfig, data: CodeRe
     sections.push(
       "",
       data.diffTruncated
-        ? "## 核心 Diff（超出长度限制已截断，必要时请用 `git show <commit>` 或只读文件工具按需查阅完整代码）"
+        ? "## 核心 Diff（超出长度限制已截断，必要时请用 `Read` / `Grep` 按相对路径查阅完整文件）"
         : "## 核心 Diff",
       "```diff",
       data.diff.trim(),
@@ -432,7 +541,8 @@ export function buildCodeReviewPrompt(config: CodeReviewTaskConfig, data: CodeRe
     "2. **证据确凿**：能基于本次 diff 与上下文代码给出明确的触发路径和因果链，而非主观猜测。",
     "",
     "## 强制证伪与禁区（非常重要）",
-    "- **先证伪再上报**：发现疑似问题时，必须先用只读工具检查调用方、类型定义、框架约定或配置，确认上游未拦截且并非刻意设计。查证后仍无法确认为真缺陷的，**一律不报**。",
+    "- **先证伪再上报**：当前工作目录即为本次审查终点版本的只读代码快照。发现疑似问题时，请直接使用 `Read` / `Grep` / `Glob` 按相对路径检查调用方、类型定义、框架约定或配置，确认上游未拦截且并非刻意设计。Grep 请尽量限定在具体业务子目录（如 `model/`、`api/`），避免全仓无边界扫描；不要尝试执行命令行/git。查证后仍无法确认为真缺陷的，**一律不报**。",
+    "- **收束查证范围**：仅在当前工作目录内围绕 diff 涉及的类、方法与直接调用方做查证，确认后立即收束给出结论；不要尝试访问当前仓库之外的其他目录或环境仓库，也不要读取 `.git` 内部文件或泛搜整仓无关文档。",
     "- **严禁报告以下内容**：",
     "  - 代码风格、命名、注释、格式、可读性、函数拆分或重构建议",
     "  - “理论上可能”“如果上游传入空值”“建议增加防御性校验/日志/单测”等未验证假设",
@@ -469,6 +579,7 @@ export interface CodeReviewHandlerOptions {
   readonly skipFetch?: boolean;
   readonly date?: string;
   readonly range?: string;
+  readonly worktreeRoot?: string;
   readonly onPrepared?: (data: CodeReviewPreparedData) => void;
 }
 
@@ -500,12 +611,15 @@ export function createCodeReviewHandler(options: CodeReviewHandlerOptions): Task
             lastReviewedAt: clock(),
           });
         }
-        const summary = `${config.repoName} (${prepared.rangeLabel}): 无新增提交`;
+        const summary =
+          prepared.emptyReason === "excluded_only"
+            ? `${config.repoName} (${prepared.rangeLabel}): ${prepared.commitCount} 个提交仅涉及已排除文件，跳过审查`
+            : `${config.repoName} (${prepared.rangeLabel}): 无新增提交`;
         if (!config.notifyOnEmpty) {
           return { silent: true, summary };
         }
         return {
-          output: `### 代码审查 · ${config.repoName}\n- 分支：\`${config.remote}/${config.branch}\`\n- 范围：\`${prepared.rangeLabel}\`\n- 结果：无新增提交，跳过本次审查。`,
+          output: `### 代码审查 · ${config.repoName}\n- 分支：\`${config.remote}/${config.branch}\`\n- 范围：\`${prepared.rangeLabel}\`\n- 结果：${prepared.emptyReason === "excluded_only" ? `${prepared.commitCount} 个提交仅涉及已排除文件` : "无新增提交"}，跳过本次审查。`,
           summary,
         };
       }
@@ -513,10 +627,21 @@ export function createCodeReviewHandler(options: CodeReviewHandlerOptions): Task
       options.onPrepared?.(prepared);
 
       const prompt = buildCodeReviewPrompt(config, prepared);
-      const report = await options.agent.ask(`code-review-${ctx.job.id}-${ctx.run.id}`, prompt, {
-        ephemeral: true,
-        signal: ctx.signal,
-      });
+      const worktreeRoot = options.worktreeRoot ?? DEFAULT_WORKTREE_ROOT;
+      const report = await withPersistentWorktree(
+        config.repoPath,
+        ctx.job.id,
+        prepared.targetSha,
+        worktreeRoot,
+        ctx.signal,
+        (worktreeDir) =>
+          options.agent.ask(`code-review-${ctx.job.id}-${ctx.run.id}`, prompt, {
+            ephemeral: true,
+            cwd: worktreeDir,
+            allowedTools: CODE_REVIEW_ALLOWED_TOOLS,
+            signal: ctx.signal,
+          })
+      );
 
       if (!isManualOverride && config.rangeMode === "watermark") {
         ctx.setState<CodeReviewState>({
@@ -555,6 +680,7 @@ export interface CodeReviewToolOptions {
   readonly targets: readonly CodeReviewToolTarget[];
   readonly clock?: () => number;
   readonly skipFetch?: boolean;
+  readonly worktreeRoot?: string;
 }
 
 function matchReviewTarget(
@@ -703,6 +829,7 @@ export function createCodeReviewTool(options: CodeReviewToolOptions): McpToolDef
         skipFetch: options.skipFetch,
         date: rawRange ? undefined : effectiveDate,
         range: rawRange,
+        worktreeRoot: options.worktreeRoot,
       });
 
       void handler

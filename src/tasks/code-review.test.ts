@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AgentBridge } from "../agent-bridge";
 import type { ScheduledJob, ScheduledRun, TaskExecutionContext } from "../scheduler/types";
 import {
@@ -53,7 +53,9 @@ function setupTempGitRepos() {
     pushDir,
     initialSha,
     pushCommit: (filename: string, content: string, message: string) => {
-      writeFileSync(join(pushDir, filename), content, "utf8");
+      const fullPath = join(pushDir, filename);
+      mkdirSync(dirname(fullPath), { recursive: true });
+      writeFileSync(fullPath, content, "utf8");
       runGitSync(pushDir, ["add", filename]);
       runGitSync(pushDir, ["commit", "-m", message]);
       runGitSync(pushDir, ["push", "origin", "main"]);
@@ -132,16 +134,25 @@ describe("code_review task handler", () => {
       const headSha = runGitSync(repos.pushDir, ["rev-parse", "HEAD"]);
 
       const askedPrompts: string[] = [];
+      let capturedWorktree: string | undefined;
+      let capturedTools: readonly string[] | undefined;
+      let worktreeHadNewFile = false;
       let mockReply = "### 严重缺陷\n- **位置**：`abc1234` · `service.ts`";
       const mockAgent: AgentBridge = {
         async ask(_sessionId, prompt, options) {
           expect(options?.ephemeral).toBe(true);
+          capturedWorktree = options?.cwd;
+          capturedTools = options?.allowedTools;
+          if (capturedWorktree) {
+            worktreeHadNewFile = existsSync(join(capturedWorktree, "service.ts"));
+          }
           askedPrompts.push(prompt);
           return mockReply;
         },
       };
 
-      const handler = createCodeReviewHandler({ agent: mockAgent });
+      const worktreeRoot = join(repos.root, "worktrees");
+      const handler = createCodeReviewHandler({ agent: mockAgent, worktreeRoot });
       const { ctx, getSavedState } = makeContext({ lastReviewedSha: repos.initialSha });
 
       const result = await handler.execute(cfg, ctx);
@@ -150,13 +161,19 @@ describe("code_review task handler", () => {
       expect(askedPrompts[0]).toContain("service.ts");
       expect(askedPrompts[0]).toContain("NO_CRITICAL_ISSUES");
       expect(askedPrompts[0]).not.toContain('"lockfileVersion"');
+      expect(capturedTools).toEqual(["Read", "Grep", "Glob"]);
+      expect(capturedWorktree).toBeTruthy();
+      expect(capturedWorktree).not.toBe(repos.workDir);
+      expect(worktreeHadNewFile).toBe(true);
+      expect(existsSync(capturedWorktree!)).toBe(true);
       expect(result.silent).toBeUndefined();
       expect(result.output).toContain("严重缺陷");
       expect(getSavedState()).toMatchObject({ lastReviewedSha: headSha });
       expect(sha2).toBeTruthy();
 
-      // Verify dirty file in workDir was untouched.
+      // Verify dirty file in workDir was untouched and stale workDir still does not have service.ts.
       expect(await Bun.file(join(repos.workDir, "dirty.txt")).text()).toBe("local uncommitted change\n");
+      expect(existsSync(join(repos.workDir, "service.ts"))).toBe(false);
 
       // Second run with no new commits short-circuits without calling agent.
       const { ctx: ctx2 } = makeContext(getSavedState());
@@ -165,11 +182,14 @@ describe("code_review task handler", () => {
       expect(emptyResult.summary).toContain("无新增提交");
       expect(askedPrompts).toHaveLength(1);
 
-      // Third run with a clean commit returns silent when agent responds NO_CRITICAL_ISSUES, and advances watermark.
+      // Third run reuses the same persistent worktree and checks out the new commit.
+      const firstWorktree = capturedWorktree;
       const sha3 = repos.pushCommit("ok.ts", "export const ok = true;\n", "feat: safe change");
       mockReply = "`NO_CRITICAL_ISSUES`";
       const { ctx: ctx3, getSavedState: getSavedState3 } = makeContext(getSavedState());
       const cleanResult = await handler.execute(cfg, ctx3);
+      expect(capturedWorktree).toBe(firstWorktree);
+      expect(existsSync(join(firstWorktree!, "ok.ts"))).toBe(true);
       expect(cleanResult.silent).toBe(true);
       expect(cleanResult.output).toBeUndefined();
       expect(cleanResult.summary).toContain("未发现严重问题");
@@ -197,9 +217,11 @@ describe("code_review task handler", () => {
         },
       };
 
+      const worktreeRoot = join(repos.root, "worktrees");
       let preparedSeen = 0;
       const rerunHandler = createCodeReviewHandler({
         agent: mockAgent,
+        worktreeRoot,
         range: `${repos.initialSha}..${sha2}`,
         onPrepared: (data) => {
           preparedSeen = data.commits.length;
@@ -214,6 +236,7 @@ describe("code_review task handler", () => {
       const todayStr = new Date().toISOString().slice(0, 10);
       const dateHandler = createCodeReviewHandler({
         agent: mockAgent,
+        worktreeRoot,
         date: todayStr,
       });
       const { ctx: ctx2, getSavedState: getSavedState2 } = makeContext({ lastReviewedSha: sha2 });
@@ -223,7 +246,7 @@ describe("code_review task handler", () => {
     } finally {
       repos.cleanup();
     }
-  });
+  }, 15_000);
 
   test("truncates oversized diff cleanly", async () => {
     const repos = setupTempGitRepos();
@@ -254,6 +277,42 @@ describe("code_review task handler", () => {
     }
   });
 
+  test("excludes nested glob patterns and short-circuits when all commits are excluded", async () => {
+    const repos = setupTempGitRepos();
+    try {
+      const cfg = validateCodeReviewConfig({
+        repoName: "demo",
+        repoPath: repos.workDir,
+        branch: "main",
+        excludePatterns: ["config/game_*/**", "lang/**"],
+      });
+      expect(cfg.excludePatterns).toContain("package-lock.json");
+      expect(cfg.excludePatterns).toContain("config/game_*/**");
+
+      repos.pushCommit("config/game_dt/item.php", "<?php return [];\n", "chore: parse dt config");
+      const headSha = repos.pushCommit("lang/dt/language.php", "<?php define('A', 'B');\n", "chore: parse lang");
+
+      let called = false;
+      const mockAgent: AgentBridge = {
+        async ask() {
+          called = true;
+          return "should not run";
+        },
+      };
+
+      const handler = createCodeReviewHandler({ agent: mockAgent });
+      const { ctx, getSavedState } = makeContext({ lastReviewedSha: repos.initialSha });
+      const result = await handler.execute(cfg, ctx);
+
+      expect(called).toBe(false);
+      expect(result.silent).toBe(true);
+      expect(result.summary).toContain("已排除文件");
+      expect(getSavedState()).toMatchObject({ lastReviewedSha: headSha });
+    } finally {
+      repos.cleanup();
+    }
+  }, 15_000);
+
   test("run_code_review tool validates input, hides local paths, and pushes results asynchronously", async () => {
     const repos = setupTempGitRepos();
     try {
@@ -274,6 +333,7 @@ describe("code_review task handler", () => {
       const tool = createCodeReviewTool({
         agent: mockAgent,
         targets: [{ id: "daily-demo", name: "Demo Review", config: cfg, timeZone: "Asia/Shanghai" }],
+        worktreeRoot: join(repos.root, "worktrees"),
       });
 
       // Tool description must not leak absolute repo paths.

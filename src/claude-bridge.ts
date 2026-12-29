@@ -143,6 +143,10 @@ export class ClaudeBridge implements AgentBridge {
     );
   }
 
+  private get localSettingsPath(): string {
+    return join(this.claudeDir, "settings.local.json");
+  }
+
   private writeLocalSettings(): void {
     mkdirSync(this.claudeDir, { recursive: true });
     const pathPatterns = [...DEFAULT_DENY_PATH_PATTERNS, ...this.denyPatterns];
@@ -160,7 +164,7 @@ export class ClaudeBridge implements AgentBridge {
       },
     };
     writeFileSync(
-      join(this.claudeDir, "settings.local.json"),
+      this.localSettingsPath,
       JSON.stringify(settings, null, 2) + "\n",
       "utf8"
     );
@@ -292,11 +296,24 @@ export class ClaudeBridge implements AgentBridge {
       args.push("--system-prompt-file", promptFile);
     }
 
-    if (this.allowedTools.length > 0) {
-      args.push("--allowedTools", this.allowedTools.join(","));
+    const effectiveTools = options.allowedTools ?? this.allowedTools;
+    if (effectiveTools.length > 0) {
+      args.push("--allowedTools", effectiveTools.join(","));
     }
 
-    const extraDirs = new Set(this.allowedPaths);
+    const allowsBash = effectiveTools.some(
+      (tool) => tool === "Bash" || tool.startsWith("Bash(")
+    );
+    if (!allowsBash) {
+      args.push("--disallowedTools", DEFAULT_DENY_TOOLS.join(","));
+    }
+
+    const effectiveCwd = options.cwd ? resolve(options.cwd) : this.cwd;
+    if (options.cwd) {
+      args.push("--settings", this.localSettingsPath);
+    }
+
+    const extraDirs = new Set(options.cwd ? [] : this.allowedPaths);
     const images = (options.images ?? []).map((p) => resolve(p));
     for (const imgPath of images) {
       extraDirs.add(dirname(imgPath));
@@ -311,7 +328,7 @@ export class ClaudeBridge implements AgentBridge {
         : prompt;
 
     const proc = Bun.spawn([this.bin, ...args], {
-      cwd: this.cwd,
+      cwd: effectiveCwd,
       env: process.env,
       stdin: new TextEncoder().encode(effectivePrompt),
       stdout: "pipe",

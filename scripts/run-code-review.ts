@@ -1,3 +1,4 @@
+import { resolve } from "node:path";
 import { ClaudeBridge } from "../src/claude-bridge";
 import { loadConfig } from "../src/config";
 import { OutboundDeliveryRegistry } from "../src/delivery";
@@ -42,12 +43,20 @@ if (!spec) {
 
 const reviewCfg = validateCodeReviewConfig(spec.config);
 const safety = await SafetyGuard.create(config.safety);
+const contextFiles: string[] = [];
+for (const filePath of config.contextFiles ?? []) {
+  const absPath = resolve(filePath);
+  if (await Bun.file(absPath).exists()) {
+    contextFiles.push(absPath);
+  }
+}
 const allowedPaths = Array.from(new Set([...(config.allowedPaths ?? []), reviewCfg.repoPath]));
 
 const claude = new ClaudeBridge({
   bin: config.claude?.bin || process.env.CLAUDE_BIN,
   cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
   model: config.claude?.model || process.env.CLAUDE_MODEL,
+  contextFiles,
   allowedPaths,
   allowedTools: config.claude?.allowedTools,
   denyPatterns: config.claude?.denyPatterns,
@@ -103,6 +112,7 @@ try {
   ]
     .filter(Boolean)
     .join(", ");
+  const startedAt = Date.now();
   console.log(`[review] running "${spec.name}" (${spec.id})${flags ? ` [${flags}]` : ""}...`);
   const handler = createCodeReviewHandler({
     agent: claude,
@@ -110,7 +120,7 @@ try {
     range: rangeOverride,
     onPrepared: verbose
       ? (data) => {
-          console.log(`[review] range: ${data.rangeLabel} (${data.commits.length} commit(s))`);
+          console.log(`[review] range: ${data.rangeLabel} (${data.commits.length} commit(s), target=${data.targetSha.slice(0, 10)})`);
           for (const c of data.commits) {
             console.log(`  - ${c.shortHash} ${c.subject} (${c.author}, ${c.date})`);
           }
@@ -123,13 +133,15 @@ try {
       : undefined,
   });
   const result = await handler.execute(reviewCfg, ctx);
+  const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
 
   if (result.silent || !result.output) {
-    console.log(`[review] silent: ${result.summary ?? "no new commits"}`);
+    console.log(`[review] silent (${elapsedSec}s): ${result.summary ?? "no new commits"}`);
     process.exit(0);
   }
 
-  console.log("\n" + result.output + "\n");
+  console.log(`\n${result.output}\n`);
+  console.log(`[review] done in ${elapsedSec}s`);
 
   if (dryRun) {
     console.log("[review] dry-run complete (skipped delivery and watermark update).");

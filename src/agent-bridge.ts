@@ -27,6 +27,10 @@ export interface AgentAskOptions {
   actor?: AgentActorContext;
   ephemeral?: boolean;
   turnId?: string;
+  /** Override subprocess working directory for this call only (e.g. isolated git worktree). */
+  cwd?: string;
+  /** Override allowed tools list for this call only. */
+  allowedTools?: readonly string[];
 }
 
 export interface AgentBridge {
