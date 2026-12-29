@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from "dingtalk-stream";
 import type { AgentBridge } from "./agent-bridge";
+import { createDingTalkLogger, sanitizeInboundPayload, type DingTalkLogger } from "./dingtalk-logger";
 import type { StickerLibrary } from "./stickers";
 
 export interface DingTalkBotOptions {
@@ -20,6 +21,15 @@ interface DingTalkRichTextItem {
   type?: string;
 }
 
+interface DingTalkCardNode {
+  elementType?: string;
+  value?: string;
+  text?: string;
+  downloadCode?: string;
+  children?: DingTalkCardNode[];
+  elements?: DingTalkCardNode[];
+}
+
 interface DingTalkRepliedMsg {
   msgType?: string;
   msgId?: string;
@@ -27,8 +37,12 @@ interface DingTalkRepliedMsg {
   senderNick?: string;
   content?: {
     text?: string;
+    content?: string;
+    title?: string;
+    markdown?: string | { title?: string; text?: string };
     downloadCode?: string;
     richText?: DingTalkRichTextItem[];
+    cardContent?: DingTalkCardNode[];
   };
 }
 
@@ -207,6 +221,49 @@ function extractRichText(items: DingTalkRichTextItem[]): { texts: string[]; down
   return { texts, downloadCodes };
 }
 
+function extractCardContent(nodes: DingTalkCardNode[]): { text: string; downloadCodes: string[] } {
+  const tokens: string[] = [];
+  const downloadCodes: string[] = [];
+
+  const visit = (list: DingTalkCardNode[]) => {
+    for (const node of list) {
+      if (node.downloadCode) {
+        downloadCodes.push(node.downloadCode);
+      }
+      const text = node.value?.trim() || node.text?.trim();
+      if (text) {
+        tokens.push(text);
+      }
+      if (Array.isArray(node.children)) {
+        visit(node.children);
+      }
+      if (Array.isArray(node.elements)) {
+        visit(node.elements);
+      }
+    }
+  };
+  visit(nodes);
+
+  const lines: string[] = [];
+  let pendingBullet: string | undefined;
+  for (const token of tokens) {
+    if (/^[•·\-*]$/.test(token)) {
+      pendingBullet = token;
+      continue;
+    }
+    if (pendingBullet) {
+      lines.push(`${pendingBullet} ${token}`);
+      pendingBullet = undefined;
+    } else {
+      lines.push(token);
+    }
+  }
+  if (pendingBullet) {
+    lines.push(pendingBullet);
+  }
+  return { text: lines.join("\n"), downloadCodes };
+}
+
 function extractRepliedMessage(replied: DingTalkRepliedMsg): { quoteBlock: string; downloadCodes: string[] } | undefined {
   let quoteText = "";
   const downloadCodes: string[] = [];
@@ -219,10 +276,20 @@ function extractRepliedMessage(replied: DingTalkRepliedMsg): { quoteBlock: strin
     const rich = extractRichText(replied.content.richText);
     quoteText = rich.texts.join("\n");
     downloadCodes.push(...rich.downloadCodes);
+  } else if (Array.isArray(replied.content?.cardContent)) {
+    const card = extractCardContent(replied.content.cardContent);
+    quoteText = card.text;
+    downloadCodes.push(...card.downloadCodes);
   } else {
-    quoteText = replied.content?.text?.trim() ?? "";
-    if (replied.content?.downloadCode) {
-      downloadCodes.push(replied.content.downloadCode);
+    const content = replied.content;
+    const md = content?.markdown;
+    const mdText = typeof md === "string" ? md : md?.text;
+    const mdTitle = typeof md === "object" ? md?.title : undefined;
+    const body = content?.text?.trim() || content?.content?.trim() || mdText?.trim() || "";
+    const title = content?.title?.trim() || mdTitle?.trim() || "";
+    quoteText = title && body && !body.includes(title) ? `${title}\n${body}` : body || title;
+    if (content?.downloadCode) {
+      downloadCodes.push(content.downloadCode);
     }
   }
 
@@ -243,7 +310,6 @@ const PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
 export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
   if (data.msgtype === "text") {
     const text = data.text?.content?.trim() ?? "";
-    if (!text) return undefined;
     if (PASSTHROUGH_COMMANDS.has(text)) {
       return { text, downloadCodes: [] };
     }
@@ -251,11 +317,12 @@ export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string
       const replied = extractRepliedMessage(data.text.repliedMsg);
       if (replied) {
         return {
-          text: `${replied.quoteBlock}\n\n${text}`,
+          text: text ? `${replied.quoteBlock}\n\n${text}` : replied.quoteBlock,
           downloadCodes: replied.downloadCodes,
         };
       }
     }
+    if (!text) return undefined;
     return { text, downloadCodes: [] };
   }
   if (data.msgtype === "picture") {
@@ -307,7 +374,19 @@ function splitChatBubbles(text: string): string[] {
   return [trimmed];
 }
 
-async function replyViaWebhook(sessionWebhook: string, content: string, atUserId?: string): Promise<void> {
+interface OutboundLogMeta {
+  logger: DingTalkLogger;
+  sessionId: string;
+  conversationId?: string;
+  isGroup: boolean;
+}
+
+async function replyViaWebhook(
+  sessionWebhook: string,
+  content: string,
+  atUserId: string | undefined,
+  logMeta: OutboundLogMeta
+): Promise<void> {
   const bubbles = splitChatBubbles(content);
   for (let i = 0; i < bubbles.length; i++) {
     if (i > 0) {
@@ -332,20 +411,53 @@ async function replyViaWebhook(sessionWebhook: string, content: string, atUserId
           ...(at ? { at } : {}),
         };
 
-    const res = await fetch(sessionWebhook, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-    });
+    const startedAt = Date.now();
+    try {
+      const res = await fetch(sessionWebhook, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const responseBody = await res.text();
+      logMeta.logger.log({
+        type: "outbound_webhook",
+        sessionId: logMeta.sessionId,
+        conversationId: logMeta.conversationId,
+        isGroup: logMeta.isGroup,
+        bubbleIndex: i,
+        bubbleCount: bubbles.length,
+        payload,
+        ok: res.ok,
+        status: res.status,
+        responseBody,
+        durationMs: Date.now() - startedAt,
+      });
 
-    if (!res.ok) {
-      const body = await res.text();
-      throw new Error(`DingTalk webhook failed (${res.status}): ${body}`);
+      if (!res.ok) {
+        throw new Error(`DingTalk webhook failed (${res.status}): ${responseBody}`);
+      }
+    } catch (err) {
+      if (!(err instanceof Error && err.message.startsWith("DingTalk webhook failed ("))) {
+        logMeta.logger.log({
+          type: "outbound_webhook",
+          sessionId: logMeta.sessionId,
+          conversationId: logMeta.conversationId,
+          isGroup: logMeta.isGroup,
+          bubbleIndex: i,
+          bubbleCount: bubbles.length,
+          payload,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - startedAt,
+        });
+      }
+      throw err;
     }
   }
 }
 
 export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ stop: () => void }> {
+  const logger = createDingTalkLogger();
   const client = new DWClient({
     clientId: options.clientId,
     clientSecret: options.clientSecret,
@@ -361,13 +473,32 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     try {
       data = JSON.parse(res.data) as DingTalkRobotMessage;
     } catch (err) {
+      logger.log({
+        type: "inbound_parse_error",
+        messageId: res.headers.messageId,
+        rawText: res.data,
+        error: err instanceof Error ? err.message : String(err),
+      });
       console.error("[DingTalk] failed to parse event data:", err);
       return;
     }
 
+    logger.log({
+      type: "inbound",
+      messageId: res.headers.messageId,
+      raw: sanitizeInboundPayload(data),
+    });
+
     // Handle both 1:1 private messages ("1") and group @-mentions ("2").
     const isGroup = data.conversationType === "2";
     if (data.conversationType !== "1" && !isGroup) {
+      logger.log({
+        type: "inbound_ignored",
+        messageId: res.headers.messageId,
+        reason: "unsupported_conversation_type",
+        conversationType: data.conversationType,
+        msgtype: data.msgtype,
+      });
       return;
     }
 
@@ -376,9 +507,23 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     const userId = data.senderStaffId ?? data.senderId;
 
     if (!parsed || !webhook || !userId) {
+      logger.log({
+        type: "inbound_ignored",
+        messageId: res.headers.messageId,
+        reason: !parsed ? "unparsed_input" : !webhook ? "missing_webhook" : "missing_user_id",
+        conversationType: data.conversationType,
+        msgtype: data.msgtype,
+      });
       return;
     }
     if (isGroup && !data.conversationId) {
+      logger.log({
+        type: "inbound_ignored",
+        messageId: res.headers.messageId,
+        reason: "missing_conversation_id",
+        conversationType: data.conversationType,
+        msgtype: data.msgtype,
+      });
       return;
     }
 
@@ -392,6 +537,12 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     const isCommand = PASSTHROUGH_COMMANDS.has(rawContent);
     const prompt = isGroup && !isCommand ? `[群成员 ${senderName}]: ${rawContent}` : rawContent;
     const atUserId = isGroup ? data.senderStaffId : undefined;
+    const logMeta: OutboundLogMeta = {
+      logger,
+      sessionId,
+      conversationId: data.conversationId,
+      isGroup,
+    };
     const logScope = isGroup
       ? `[DingTalk Group ${data.conversationTitle ?? safeGroupId}]`
       : "[DingTalk C2C]";
@@ -402,12 +553,13 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     const sendReply = async (rawReply: string) => {
       const extracted = options.stickers ? options.stickers.extract(rawReply) : { text: rawReply };
       if (extracted.text) {
-        await replyViaWebhook(webhook, extracted.text, atUserId);
+        await replyViaWebhook(webhook, extracted.text, atUserId, logMeta);
       }
       if (extracted.stickerPath) {
         if (extracted.text) {
           await Bun.sleep(450 + Math.floor(Math.random() * 350));
         }
+        const imgStartedAt = Date.now();
         try {
           await sendImage({
             robotCode,
@@ -416,7 +568,28 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
             conversationId: data.conversationId,
             filePath: extracted.stickerPath,
           });
+          logger.log({
+            type: "outbound_image",
+            sessionId,
+            conversationId: data.conversationId,
+            isGroup,
+            stickerName: extracted.stickerName,
+            filePath: extracted.stickerPath,
+            ok: true,
+            durationMs: Date.now() - imgStartedAt,
+          });
         } catch (imgErr) {
+          logger.log({
+            type: "outbound_image",
+            sessionId,
+            conversationId: data.conversationId,
+            isGroup,
+            stickerName: extracted.stickerName,
+            filePath: extracted.stickerPath,
+            ok: false,
+            error: imgErr instanceof Error ? imgErr.message : String(imgErr),
+            durationMs: Date.now() - imgStartedAt,
+          });
           console.error(`${logScope} failed to send sticker (${extracted.stickerName}):`, imgErr);
         }
       }
@@ -441,7 +614,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
     } catch (err) {
       console.error(`${logScope} agent bridge error for ${userId}:`, err);
       try {
-        await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。", atUserId);
+        await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。", atUserId, logMeta);
       } catch (replyErr) {
         console.error(`${logScope} failed to send error reply:`, replyErr);
       }

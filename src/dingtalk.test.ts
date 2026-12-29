@@ -75,6 +75,119 @@ describe("extractDingTalkInput", () => {
     });
   });
 
+  test("extracts reply to interactiveCard cardContent message", () => {
+    expect(
+      extractDingTalkInput({
+        msgtype: "text",
+        text: {
+          content: " 测试引用机器人卡片，能看到吗",
+          isReplyMsg: true,
+          repliedMsg: {
+            msgType: "interactiveCard",
+            content: {
+              cardContent: [
+                {
+                  elementType: "RICHTEXT",
+                  children: [
+                    { elementType: "TEXT", value: "H5 预上线配置解析" },
+                    { elementType: "TEXT", value: "•" },
+                    { elementType: "TEXT", value: "test 仓库同步完成（2026-12-28 09:57 H5配置解析）" },
+                    { elementType: "TEXT", value: "•" },
+                    { elementType: "TEXT", value: "common 仓库同步完成（2026-12-28 16:38 关闭幽林）" },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      })
+    ).toEqual({
+      text: [
+        "[引用消息]",
+        "> H5 预上线配置解析",
+        "> • test 仓库同步完成（2026-12-28 09:57 H5配置解析）",
+        "> • common 仓库同步完成（2026-12-28 16:38 关闭幽林）",
+        "",
+        "测试引用机器人卡片，能看到吗",
+      ].join("\n"),
+      downloadCodes: [],
+    });
+  });
+
+  test("extracts reply from content.content and markdown object fallbacks", () => {
+    expect(
+      extractDingTalkInput({
+        msgtype: "text",
+        text: {
+          content: "帮我看下",
+          isReplyMsg: true,
+          repliedMsg: {
+            msgType: "text",
+            senderNick: "王五",
+            content: { content: "正文在 content.content" },
+          },
+        },
+      })
+    ).toEqual({
+      text: "[引用 王五 的消息]\n> 正文在 content.content\n\n帮我看下",
+      downloadCodes: [],
+    });
+
+    expect(
+      extractDingTalkInput({
+        msgtype: "text",
+        text: {
+          content: "什么意思",
+          isReplyMsg: true,
+          repliedMsg: {
+            msgType: "markdown",
+            content: { markdown: { title: "通知标题", text: "第一段\n第二段" } },
+          },
+        },
+      })
+    ).toEqual({
+      text: "[引用消息]\n> 通知标题\n> 第一段\n> 第二段\n\n什么意思",
+      downloadCodes: [],
+    });
+  });
+
+  test("extracts quoted message when replying with only @-mention (whitespace content)", () => {
+    expect(
+      extractDingTalkInput({
+        msgtype: "text",
+        text: {
+          content: " ",
+          isReplyMsg: true,
+          repliedMsg: {
+            msgType: "interactiveCard",
+            content: {
+              cardContent: [
+                {
+                  elementType: "RICHTEXT",
+                  children: [
+                    { elementType: "TEXT", value: "H5 预上线配置解析" },
+                    { elementType: "TEXT", value: "•" },
+                    { elementType: "TEXT", value: "ready 配置文件无变更，无需提交" },
+                  ],
+                },
+              ],
+            },
+          },
+        },
+      })
+    ).toEqual({
+      text: "[引用消息]\n> H5 预上线配置解析\n> • ready 配置文件无变更，无需提交",
+      downloadCodes: [],
+    });
+
+    expect(
+      extractDingTalkInput({
+        msgtype: "text",
+        text: { content: "   " },
+      })
+    ).toBeUndefined();
+  });
+
   test("keeps /reset, /new, /cancel, and /stop commands clean even when replying", () => {
     for (const cmd of ["/new", "/reset", "/cancel", "/stop"]) {
       expect(
