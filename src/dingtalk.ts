@@ -4,12 +4,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from "dingtalk-stream";
 import type { AgentBridge } from "./agent-bridge";
+import { splitMarkdownChunks } from "./delivery";
 import { createDingTalkLogger, sanitizeInboundPayload, type DingTalkLogger } from "./dingtalk-logger";
+import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
 
 export interface DingTalkBotOptions {
   clientId: string;
   clientSecret: string;
+  channelKey?: string;
   agent: AgentBridge;
   systemPromptFile?: string;
   stickers?: StickerLibrary;
@@ -77,7 +80,7 @@ function extFromContentType(contentType: string | null): string {
   return ".png";
 }
 
-function createDingTalkMediaClient(clientId: string, clientSecret: string) {
+function createDingTalkOpenApiClient(clientId: string, clientSecret: string) {
   let cachedToken: { token: string; expiresAt: number } | undefined;
   const mediaIdCache = new Map<string, { mediaId: string; expiresAt: number }>();
 
@@ -204,7 +207,56 @@ function createDingTalkMediaClient(clientId: string, clientSecret: string) {
     }
   }
 
-  return { downloadImage, sendImage };
+  async function sendMessage(target: {
+    robotCode: string;
+    isGroup: boolean;
+    userId?: string;
+    conversationId?: string;
+    content: string;
+  }): Promise<void> {
+    const accessToken = await getAccessToken();
+    const useMarkdown = hasMarkdown(target.content);
+    const msgKey = useMarkdown ? "sampleMarkdown" : "sampleText";
+    const msgParam = useMarkdown
+      ? JSON.stringify({
+          title: extractTitle(target.content),
+          text: normalizeDingTalkMarkdown(target.content),
+        })
+      : JSON.stringify({
+          content: target.content,
+        });
+
+    const endpoint = target.isGroup
+      ? "https://api.dingtalk.com/v1.0/robot/groupMessages/send"
+      : "https://api.dingtalk.com/v1.0/robot/oToMessages/batchSend";
+    const body = target.isGroup
+      ? {
+          robotCode: target.robotCode,
+          openConversationId: target.conversationId,
+          msgKey,
+          msgParam,
+        }
+      : {
+          robotCode: target.robotCode,
+          userIds: [target.userId],
+          msgKey,
+          msgParam,
+        };
+
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "x-acs-dingtalk-access-token": accessToken,
+      },
+      body: JSON.stringify(body),
+    });
+    if (!res.ok) {
+      throw new Error(`DingTalk sendMessage failed (${res.status}): ${await res.text()}`);
+    }
+  }
+
+  return { downloadImage, sendImage, sendMessage };
 }
 
 function extractRichText(items: DingTalkRichTextItem[]): { texts: string[]; downloadCodes: string[] } {
@@ -305,7 +357,7 @@ function extractRepliedMessage(replied: DingTalkRepliedMsg): { quoteBlock: strin
   return { quoteBlock, downloadCodes };
 }
 
-const PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
+const PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop", "/id"]);
 
 export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
   if (data.msgtype === "text") {
@@ -456,14 +508,88 @@ async function replyViaWebhook(
   }
 }
 
-export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ stop: () => void }> {
+export interface DingTalkBotHandle {
+  stop: () => void;
+  sendProactive: (target: Extract<DeliveryTarget, { channel: "dingtalk" }>, content: string) => Promise<void>;
+}
+
+export async function startDingTalkBot(options: DingTalkBotOptions): Promise<DingTalkBotHandle> {
   const logger = createDingTalkLogger();
   const client = new DWClient({
     clientId: options.clientId,
     clientSecret: options.clientSecret,
   });
 
-  const { downloadImage, sendImage } = createDingTalkMediaClient(options.clientId, options.clientSecret);
+  const { downloadImage, sendImage, sendMessage } = createDingTalkOpenApiClient(
+    options.clientId,
+    options.clientSecret
+  );
+
+  const sendProactive = async (
+    target: Extract<DeliveryTarget, { channel: "dingtalk" }>,
+    content: string
+  ): Promise<void> => {
+    const robotCode = target.robotCode || options.clientId;
+    if (target.isGroup && !target.conversationId) {
+      throw new Error("DingTalk group proactive message requires conversationId");
+    }
+    if (!target.isGroup && !target.userId) {
+      throw new Error("DingTalk c2c proactive message requires userId (senderStaffId)");
+    }
+
+    const extracted = options.stickers ? options.stickers.extract(content) : { text: content };
+    const chunks = extracted.text ? splitMarkdownChunks(extracted.text, 3500) : [];
+    for (let i = 0; i < chunks.length; i++) {
+      if (i > 0) {
+        await Bun.sleep(350);
+      }
+      const chunk = chunks[i]!;
+      const startedAt = Date.now();
+      try {
+        await sendMessage({
+          robotCode,
+          isGroup: target.isGroup,
+          conversationId: target.conversationId,
+          userId: target.userId,
+          content: chunk,
+        });
+        logger.log({
+          type: "outbound_proactive",
+          conversationId: target.conversationId,
+          isGroup: target.isGroup,
+          chunkIndex: i,
+          chunkCount: chunks.length,
+          ok: true,
+          durationMs: Date.now() - startedAt,
+        });
+      } catch (err) {
+        logger.log({
+          type: "outbound_proactive",
+          conversationId: target.conversationId,
+          isGroup: target.isGroup,
+          chunkIndex: i,
+          chunkCount: chunks.length,
+          ok: false,
+          error: err instanceof Error ? err.message : String(err),
+          durationMs: Date.now() - startedAt,
+        });
+        throw err;
+      }
+    }
+
+    if (extracted.stickerPath && (target.conversationId || target.userId)) {
+      if (chunks.length > 0) {
+        await Bun.sleep(350);
+      }
+      await sendImage({
+        robotCode,
+        isGroup: target.isGroup,
+        userId: target.userId ?? "",
+        conversationId: target.conversationId,
+        filePath: extracted.stickerPath,
+      });
+    }
+  };
 
   client.registerCallbackListener(TOPIC_ROBOT, async (res: DWClientDownStream) => {
     // Ack immediately so DingTalk does not retry while pi is processing.
@@ -550,6 +676,51 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
       `${logScope} ${senderName}: ${rawContent}${parsed.downloadCodes.length > 0 ? ` [${parsed.downloadCodes.length} image(s)]` : ""}`
     );
 
+    if (rawContent === "/id") {
+      const lines = isGroup
+        ? [
+            "当前钉钉群聊投递标识：",
+            `- channelKey: \`${options.channelKey ?? options.clientId}\``,
+            `- conversationId: \`${data.conversationId}\``,
+            `- robotCode: \`${robotCode}\``,
+            `- sessionId: \`${sessionId}\``,
+          ]
+        : [
+            "当前钉钉私聊投递标识：",
+            `- channelKey: \`${options.channelKey ?? options.clientId}\``,
+            `- senderStaffId: \`${data.senderStaffId ?? "(缺失，无法用于单聊主动推送)"}\``,
+            `- senderId: \`${data.senderId ?? ""}\``,
+            `- robotCode: \`${robotCode}\``,
+            `- sessionId: \`${sessionId}\``,
+          ];
+      try {
+        await replyViaWebhook(webhook, lines.join("\n"), atUserId, logMeta);
+      } catch (err) {
+        console.error(`${logScope} failed to reply /id:`, err);
+      }
+      return;
+    }
+
+    const deliveryTarget: DeliveryTarget | undefined = isGroup
+      ? {
+          channel: "dingtalk",
+          channelKey: options.channelKey,
+          isGroup: true,
+          robotCode,
+          conversationId: data.conversationId,
+          systemPromptFile: options.systemPromptFile,
+        }
+      : data.senderStaffId
+        ? {
+            channel: "dingtalk",
+            channelKey: options.channelKey,
+            isGroup: false,
+            robotCode,
+            userId: data.senderStaffId,
+            systemPromptFile: options.systemPromptFile,
+          }
+        : undefined;
+
     const sendReply = async (rawReply: string) => {
       const extracted = options.stickers ? options.stickers.extract(rawReply) : { text: rawReply };
       if (extracted.text) {
@@ -608,6 +779,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
           channel: "dingtalk",
           isGroup,
           userId,
+          deliveryTarget,
         },
       });
       await sendReply(reply);
@@ -634,5 +806,6 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<{ s
 
   return {
     stop: () => client.disconnect(),
+    sendProactive,
   };
 }

@@ -1,3 +1,5 @@
+import type { DeliveryTarget } from "./scheduler/types";
+
 export class TaskAbortedError extends Error {
   constructor(message = "Task aborted") {
     super(message);
@@ -14,6 +16,7 @@ export interface AgentActorContext {
   isGroup: boolean;
   userId?: string;
   isOwner?: boolean;
+  deliveryTarget?: DeliveryTarget;
 }
 
 export interface AgentAskOptions {

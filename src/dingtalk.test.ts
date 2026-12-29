@@ -188,8 +188,8 @@ describe("extractDingTalkInput", () => {
     ).toBeUndefined();
   });
 
-  test("keeps /reset, /new, /cancel, and /stop commands clean even when replying", () => {
-    for (const cmd of ["/new", "/reset", "/cancel", "/stop"]) {
+  test("keeps /reset, /new, /cancel, /stop, and /id commands clean even when replying", () => {
+    for (const cmd of ["/new", "/reset", "/cancel", "/stop", "/id"]) {
       expect(
         extractDingTalkInput({
           msgtype: "text",

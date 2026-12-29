@@ -44,6 +44,16 @@ export type DingTalkLogEvent =
       ok: boolean;
       error?: string;
       durationMs: number;
+    }
+  | {
+      type: "outbound_proactive";
+      conversationId?: string;
+      isGroup: boolean;
+      chunkIndex: number;
+      chunkCount: number;
+      ok: boolean;
+      error?: string;
+      durationMs: number;
     };
 
 export interface DingTalkLogger {
