@@ -150,6 +150,45 @@ function getLocalDateParts(timestamp: number, timeZone: string): { year: number;
 }
 
 /**
+ * Compute `[YYYY-MM-DD 00:00, next day 00:00)` in the given IANA timezone as ISO UTC strings.
+ */
+export function getDateWindow(dateStr: string, timeZone: string): {
+  sinceIso: string;
+  untilIso: string;
+  label: string;
+} {
+  const match = dateStr.trim().match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!match) {
+    throw new Error(`Invalid date format "${dateStr}" (expected YYYY-MM-DD)`);
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const startUtc = Date.UTC(year, month - 1, day);
+  const checkDate = new Date(startUtc);
+  if (
+    checkDate.getUTCFullYear() !== year ||
+    checkDate.getUTCMonth() !== month - 1 ||
+    checkDate.getUTCDate() !== day
+  ) {
+    throw new Error(`Invalid calendar date: "${dateStr}"`);
+  }
+  const endUtc = startUtc + 24 * 60 * 60 * 1000;
+
+  // Compute timezone offset at mid-day of the target date.
+  const probe = startUtc + 12 * 3600_000;
+  const localStr = new Date(probe).toLocaleString("sv-SE", { timeZone });
+  const localAsUtc = Date.parse(`${localStr.replace(" ", "T")}Z`);
+  const offsetMs = Number.isFinite(localAsUtc) ? localAsUtc - probe : 0;
+
+  return {
+    sinceIso: new Date(startUtc - offsetMs).toISOString(),
+    untilIso: new Date(endUtc - offsetMs).toISOString(),
+    label: dateStr.trim(),
+  };
+}
+
+/**
  * Compute `[yesterday 00:00, today 00:00)` in the given IANA timezone as ISO UTC strings.
  */
 export function getYesterdayWindow(now: number, timeZone: string): {
@@ -158,24 +197,9 @@ export function getYesterdayWindow(now: number, timeZone: string): {
   label: string;
 } {
   const today = getLocalDateParts(now, timeZone);
-  const todayMidUtc = Date.UTC(today.year, today.month - 1, today.day);
-  const yesterdayMidUtc = todayMidUtc - 24 * 60 * 60 * 1000;
-
-  // Approximate timezone offset at `now` using formatted local time vs UTC.
-  const localStr = new Date(now).toLocaleString("sv-SE", { timeZone });
-  const localAsUtc = Date.parse(`${localStr.replace(" ", "T")}Z`);
-  const offsetMs = Number.isFinite(localAsUtc) ? localAsUtc - Math.floor(now / 1000) * 1000 : 0;
-
-  const sinceMs = yesterdayMidUtc - offsetMs;
-  const untilMs = todayMidUtc - offsetMs;
-  const yParts = getLocalDateParts(sinceMs + 12 * 3600_000, timeZone);
+  const yParts = getLocalDateParts(Date.UTC(today.year, today.month - 1, today.day) - 12 * 3600_000, timeZone);
   const pad2 = (n: number) => String(n).padStart(2, "0");
-
-  return {
-    sinceIso: new Date(sinceMs).toISOString(),
-    untilIso: new Date(untilMs).toISOString(),
-    label: `${yParts.year}-${pad2(yParts.month)}-${pad2(yParts.day)}`,
-  };
+  return getDateWindow(`${yParts.year}-${pad2(yParts.month)}-${pad2(yParts.day)}`, timeZone);
 }
 
 function parseCommitLog(output: string): CommitInfo[] {
@@ -230,6 +254,8 @@ export async function prepareCodeReviewData(
     now?: number;
     signal?: AbortSignal;
     skipFetch?: boolean;
+    date?: string;
+    range?: string;
   }
 ): Promise<CodeReviewPreparedData | { empty: true; headSha: string; rangeLabel: string }> {
   const ref = `${config.remote}/${config.branch}`;
@@ -250,11 +276,28 @@ export async function prepareCodeReviewData(
   const headSha = revRes.stdout.trim();
 
   const now = options.now ?? Date.now();
-  let useWatermarkRange = false;
+  const explicitRange = options.range?.trim();
+  const explicitDate = options.date?.trim();
+  let diffRangeSpec: string | undefined;
+  let singleCommit: string | undefined;
   let logRangeArgs: string[] = [];
   let rangeLabel = "";
 
-  if (config.rangeMode === "watermark" && options.lastReviewedSha) {
+  if (explicitRange) {
+    if (explicitRange.includes("..")) {
+      diffRangeSpec = explicitRange;
+      logRangeArgs = [explicitRange];
+      rangeLabel = explicitRange;
+    } else {
+      singleCommit = explicitRange;
+      logRangeArgs = ["-n", "1", explicitRange];
+      rangeLabel = explicitRange;
+    }
+  } else if (explicitDate) {
+    const win = getDateWindow(explicitDate, options.timeZone);
+    logRangeArgs = [ref, `--since=${win.sinceIso}`, `--until=${win.untilIso}`];
+    rangeLabel = win.label;
+  } else if (config.rangeMode === "watermark" && options.lastReviewedSha) {
     if (options.lastReviewedSha === headSha) {
       return {
         empty: true,
@@ -268,14 +311,15 @@ export async function prepareCodeReviewData(
       options.signal
     );
     if (checkOld.exitCode === 0) {
-      useWatermarkRange = true;
-      const spec = `${options.lastReviewedSha}..${headSha}`;
-      logRangeArgs = [spec];
+      diffRangeSpec = `${options.lastReviewedSha}..${headSha}`;
+      logRangeArgs = [diffRangeSpec];
       rangeLabel = `${options.lastReviewedSha.slice(0, 8)}..${headSha.slice(0, 8)}`;
+    } else {
+      const win = getYesterdayWindow(now, options.timeZone);
+      logRangeArgs = [ref, `--since=${win.sinceIso}`, `--until=${win.untilIso}`];
+      rangeLabel = win.label;
     }
-  }
-
-  if (!useWatermarkRange) {
+  } else {
     const win = getYesterdayWindow(now, options.timeZone);
     logRangeArgs = [ref, `--since=${win.sinceIso}`, `--until=${win.untilIso}`];
     rangeLabel = win.label;
@@ -299,11 +343,15 @@ export async function prepareCodeReviewData(
   let stat = "";
   let rawDiff = "";
 
-  if (useWatermarkRange && options.lastReviewedSha) {
-    const rangeSpec = `${options.lastReviewedSha}..${headSha}`;
-    const statRes = await runGit(config.repoPath, ["diff", "--stat", rangeSpec, "--", ...pathspecs], options.signal);
+  if (singleCommit) {
+    const statRes = await runGit(config.repoPath, ["show", "--stat", "--format=", singleCommit, "--", ...pathspecs], options.signal);
     if (statRes.exitCode === 0) stat = statRes.stdout.trim();
-    const diffRes = await runGit(config.repoPath, ["diff", rangeSpec, "--", ...pathspecs], options.signal);
+    const diffRes = await runGit(config.repoPath, ["show", "--format=", singleCommit, "--", ...pathspecs], options.signal);
+    if (diffRes.exitCode === 0) rawDiff = diffRes.stdout;
+  } else if (diffRangeSpec) {
+    const statRes = await runGit(config.repoPath, ["diff", "--stat", diffRangeSpec, "--", ...pathspecs], options.signal);
+    if (statRes.exitCode === 0) stat = statRes.stdout.trim();
+    const diffRes = await runGit(config.repoPath, ["diff", diffRangeSpec, "--", ...pathspecs], options.signal);
     if (diffRes.exitCode === 0) rawDiff = diffRes.stdout;
   } else {
     const oldest = commits[commits.length - 1]!.hash;
@@ -334,15 +382,19 @@ export async function prepareCodeReviewData(
   };
 }
 
+export const NO_CRITICAL_ISSUES_MARKER = "NO_CRITICAL_ISSUES";
+
 export function buildCodeReviewPrompt(config: CodeReviewTaskConfig, data: CodeReviewPreparedData): string {
   const commitLines = data.commits.map(
     (c) => `- \`${c.shortHash}\` ${c.subject} (${c.author}, ${c.date})`
   );
 
   const sections = [
-    "你是一名严谨的资深后端工程师，请对以下远端分支的新增提交执行只读 Code Review。",
+    "你的唯一职责是：检查以下新增提交中是否存在**会导致线上故障的确定性严重缺陷**。",
     "",
-    `## 审查目标`,
+    "你不是代码风格审查员，也不是代码导师。**默认结论是「无严重问题」**——误报或对同事代码提非必要建议的危害，远大于漏掉细节优化。",
+    "",
+    "## 审查目标",
     `- 仓库：${config.repoName}`,
     `- 分支：\`${config.remote}/${config.branch}\``,
     `- 范围：\`${data.rangeLabel}\`（共 ${data.commits.length} 个非 merge 提交）`,
@@ -359,7 +411,7 @@ export function buildCodeReviewPrompt(config: CodeReviewTaskConfig, data: CodeRe
     sections.push(
       "",
       data.diffTruncated
-        ? "## 核心 Diff（超出长度限制已截断，必要时请用 `git show <commit>` 或 `Read` 按需查阅完整代码）"
+        ? "## 核心 Diff（超出长度限制已截断，必要时请用 `git show <commit>` 或只读文件工具按需查阅完整代码）"
         : "## 核心 Diff",
       "```diff",
       data.diff.trim(),
@@ -369,18 +421,33 @@ export function buildCodeReviewPrompt(config: CodeReviewTaskConfig, data: CodeRe
 
   sections.push(
     "",
-    "## 审查标准（高信噪比）",
-    "1. 只关注真正影响线上稳定性、正确性、安全性或性能的问题：",
-    "   - **P0（严重）**：必定导致崩溃、数据损坏/丢失、资金/权限严重漏洞、死锁或线上事故。",
-    "   - **P1（风险）**：边界条件遗漏、空值/异常吞噬、并发竞态、事务缺失、慢查询/N+1、兼容性破坏。",
-    "   - **P2（建议）**：确实值得改进的可维护性或错误处理细节（最多 3 条，不要吹毛求疵）。",
-    "2. 每条问题必须标明：`commit 短哈希`、`相对文件路径`、具体风险说明与简短修复建议。",
-    "3. 如果本次改动没有实质风险，请明确写「未发现明显风险」，不要为了凑数编造问题。",
-    "4. 需要查看被调用方或上下文时，请基于远端分支只读查看（`git show <commit>:<path>` 或只读文件工具），不要受本地工作区未提交改动影响。",
-    "5. **输出格式（适配钉钉 Markdown）**：",
-    "   - 使用 `###` 标题与无序列表，**不要使用 Markdown 表格**。",
-    "   - 不要输出本机盘符或完整本地绝对路径，只使用相对路径。",
-    "   - 控制篇幅精炼清晰，包含：`### 变更概览`、`### 风险与问题`（按 P0/P1/P2 分组）、`### 总结`。"
+    "## 判定标准（必须同时满足两条才允许上报）",
+    "1. **后果严重**：必定或高概率导致以下问题之一：",
+    "   - 服务崩溃 / Panic / 不可恢复的异常",
+    "   - 数据损坏、数据丢失、状态错乱、资金或核心数值计算错误",
+    "   - 死锁、竞态条件、连接/内存/协程等严重资源泄漏",
+    "   - 安全漏洞、越权访问、敏感信息泄露",
+    "   - 明显的逻辑错误（如条件取反、错误分支、破坏线上兼容性的协议/数据结构变更）",
+    "2. **证据确凿**：能基于本次 diff 与上下文代码给出明确的触发路径和因果链，而非主观猜测。",
+    "",
+    "## 强制证伪与禁区（非常重要）",
+    "- **先证伪再上报**：发现疑似问题时，必须先用只读工具检查调用方、类型定义、框架约定或配置，确认上游未拦截且并非刻意设计。查证后仍无法确认为真缺陷的，**一律不报**。",
+    "- **严禁报告以下内容**：",
+    "  - 代码风格、命名、注释、格式、可读性、函数拆分或重构建议",
+    "  - “理论上可能”“如果上游传入空值”“建议增加防御性校验/日志/单测”等未验证假设",
+    "  - 轻微性能波动或不影响正确性的细节改进",
+    "- 绝不为了体现“认真审查过”而凑问题。",
+    "",
+    "## 输出规则（严格遵守）",
+    `- **若未发现符合上述标准的严重问题**：仅输出单独一行 \`${NO_CRITICAL_ISSUES_MARKER}\`，不要输出任何其他解释、总结或评价。`,
+    "- **若确实发现严重问题**：",
+    "  - 语气客观、克制、就事论事，只陈述技术事实与故障后果，不评价作者或代码质量。",
+    "  - 使用钉钉友好的 Markdown（`###` 标题 + 无序列表 + 行内代码，**不使用表格**，**不输出本机盘符或绝对路径**）。",
+    "  - 仅列出达到门槛的问题，每条固定包含：",
+    "    - **位置**：`commit 短哈希` · `相对文件路径`（附关键函数/符号名）",
+    "    - **问题与后果**：具体触发条件及确定性故障后果",
+    "    - **验证依据**：结合 diff 或上下文代码确认的事实",
+    "    - **修复方向**：一句话说明最小修复方案"
   );
 
   if (config.focusPrompt) {
@@ -390,14 +457,23 @@ export function buildCodeReviewPrompt(config: CodeReviewTaskConfig, data: CodeRe
   return sections.join("\n");
 }
 
+function isNoCriticalIssuesReport(report: string): boolean {
+  const normalized = report.trim().replace(/^`+|`+$/g, "").trim();
+  return normalized === NO_CRITICAL_ISSUES_MARKER;
+}
+
 export interface CodeReviewHandlerOptions {
   readonly agent: AgentBridge;
   readonly clock?: () => number;
   readonly skipFetch?: boolean;
+  readonly date?: string;
+  readonly range?: string;
+  readonly onPrepared?: (data: CodeReviewPreparedData) => void;
 }
 
 export function createCodeReviewHandler(options: CodeReviewHandlerOptions): TaskHandler<CodeReviewTaskConfig> {
   const clock = options.clock ?? (() => Date.now());
+  const isManualOverride = Boolean(options.date?.trim() || options.range?.trim());
 
   return {
     type: "code_review",
@@ -412,23 +488,28 @@ export function createCodeReviewHandler(options: CodeReviewHandlerOptions): Task
         now: clock(),
         signal: ctx.signal,
         skipFetch: options.skipFetch,
+        date: options.date,
+        range: options.range,
       });
 
       if ("empty" in prepared) {
-        if (config.rangeMode === "watermark") {
+        if (!isManualOverride && config.rangeMode === "watermark") {
           ctx.setState<CodeReviewState>({
             lastReviewedSha: prepared.headSha,
             lastReviewedAt: clock(),
           });
         }
+        const summary = `${config.repoName} (${prepared.rangeLabel}): 无新增提交`;
         if (!config.notifyOnEmpty) {
-          return { silent: true };
+          return { silent: true, summary };
         }
         return {
           output: `### 代码审查 · ${config.repoName}\n- 分支：\`${config.remote}/${config.branch}\`\n- 范围：\`${prepared.rangeLabel}\`\n- 结果：无新增提交，跳过本次审查。`,
-          summary: `${config.repoName} (${prepared.rangeLabel}): 无新增提交`,
+          summary,
         };
       }
+
+      options.onPrepared?.(prepared);
 
       const prompt = buildCodeReviewPrompt(config, prepared);
       const report = await options.agent.ask(`code-review-${ctx.job.id}-${ctx.run.id}`, prompt, {
@@ -436,14 +517,21 @@ export function createCodeReviewHandler(options: CodeReviewHandlerOptions): Task
         signal: ctx.signal,
       });
 
-      if (config.rangeMode === "watermark") {
+      if (!isManualOverride && config.rangeMode === "watermark") {
         ctx.setState<CodeReviewState>({
           lastReviewedSha: prepared.headSha,
           lastReviewedAt: clock(),
         });
       }
 
-      const header = `### 代码审查 · ${config.repoName} (\`${config.remote}/${config.branch}\`)\n> 范围：\`${prepared.rangeLabel}\` · 提交数：${prepared.commits.length}`;
+      if (isNoCriticalIssuesReport(report)) {
+        return {
+          silent: true,
+          summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交，未发现严重问题`,
+        };
+      }
+
+      const header = `### 代码审查风险提示 · ${config.repoName} (\`${config.remote}/${config.branch}\`)\n> 范围：\`${prepared.rangeLabel}\` · 提交数：${prepared.commits.length}`;
       const output = report.startsWith("###") ? report : `${header}\n\n${report}`;
       return {
         output,

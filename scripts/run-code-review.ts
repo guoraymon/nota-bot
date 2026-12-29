@@ -12,9 +12,17 @@ import {
 import type { ScheduledJob, ScheduledRun, TaskExecutionContext } from "../src/scheduler/types";
 
 const args = process.argv.slice(2);
+const readFlagValue = (flag: string): string | undefined => {
+  const idx = args.indexOf(flag);
+  return idx >= 0 ? args[idx + 1] : undefined;
+};
+
 const dryRun = args.includes("--dry-run");
-const jobFlagIdx = args.indexOf("--job");
-const targetJobId = jobFlagIdx >= 0 ? args[jobFlagIdx + 1] : undefined;
+const verbose = args.includes("--verbose");
+const targetJobId = readFlagValue("--job");
+const dateOverride = readFlagValue("--date");
+const rangeOverride = readFlagValue("--range");
+const isManualOverride = Boolean(dateOverride || rangeOverride);
 
 const config = await loadConfig();
 const reviewSpecs = (config.schedules ?? []).filter((s) => s.type === "code_review");
@@ -81,19 +89,43 @@ const ctx: TaskExecutionContext = {
   getState: <T>() => state as T | undefined,
   setState: <T>(val: T) => {
     state = val as CodeReviewState;
-    if (!dryRun && existingJob) {
+    if (!dryRun && !isManualOverride && existingJob) {
       store.updateJobStateData(spec.id, val);
     }
   },
 };
 
 try {
-  console.log(`[review] running "${spec.name}" (${spec.id})${dryRun ? " [dry-run]" : ""}...`);
-  const handler = createCodeReviewHandler({ agent: claude });
+  const flags = [
+    dryRun ? "dry-run" : "",
+    dateOverride ? `date=${dateOverride}` : "",
+    rangeOverride ? `range=${rangeOverride}` : "",
+  ]
+    .filter(Boolean)
+    .join(", ");
+  console.log(`[review] running "${spec.name}" (${spec.id})${flags ? ` [${flags}]` : ""}...`);
+  const handler = createCodeReviewHandler({
+    agent: claude,
+    date: dateOverride,
+    range: rangeOverride,
+    onPrepared: verbose
+      ? (data) => {
+          console.log(`[review] range: ${data.rangeLabel} (${data.commits.length} commit(s))`);
+          for (const c of data.commits) {
+            console.log(`  - ${c.shortHash} ${c.subject} (${c.author}, ${c.date})`);
+          }
+          if (data.stat) {
+            console.log("[review] stat:\n" + data.stat);
+          }
+          const diffBytes = Buffer.byteLength(data.diff, "utf8");
+          console.log(`[review] diff size: ${diffBytes} bytes${data.diffTruncated ? " (truncated)" : ""}`);
+        }
+      : undefined,
+  });
   const result = await handler.execute(reviewCfg, ctx);
 
   if (result.silent || !result.output) {
-    console.log("[review] no new commits (silent).");
+    console.log(`[review] silent: ${result.summary ?? "no new commits"}`);
     process.exit(0);
   }
 

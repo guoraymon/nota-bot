@@ -131,11 +131,12 @@ describe("code_review task handler", () => {
       const headSha = runGitSync(repos.pushDir, ["rev-parse", "HEAD"]);
 
       const askedPrompts: string[] = [];
+      let mockReply = "### 严重缺陷\n- **位置**：`abc1234` · `service.ts`";
       const mockAgent: AgentBridge = {
         async ask(_sessionId, prompt, options) {
           expect(options?.ephemeral).toBe(true);
           askedPrompts.push(prompt);
-          return "### 变更概览\n- 新增 `service.ts`\n\n### 风险与问题\n- 未发现明显风险";
+          return mockReply;
         },
       };
 
@@ -146,8 +147,10 @@ describe("code_review task handler", () => {
       expect(askedPrompts).toHaveLength(1);
       expect(askedPrompts[0]).toContain("feat: add service");
       expect(askedPrompts[0]).toContain("service.ts");
+      expect(askedPrompts[0]).toContain("NO_CRITICAL_ISSUES");
       expect(askedPrompts[0]).not.toContain('"lockfileVersion"');
-      expect(result.output).toContain("未发现明显风险");
+      expect(result.silent).toBeUndefined();
+      expect(result.output).toContain("严重缺陷");
       expect(getSavedState()).toMatchObject({ lastReviewedSha: headSha });
       expect(sha2).toBeTruthy();
 
@@ -158,7 +161,64 @@ describe("code_review task handler", () => {
       const { ctx: ctx2 } = makeContext(getSavedState());
       const emptyResult = await handler.execute(cfg, ctx2);
       expect(emptyResult.silent).toBe(true);
+      expect(emptyResult.summary).toContain("无新增提交");
       expect(askedPrompts).toHaveLength(1);
+
+      // Third run with a clean commit returns silent when agent responds NO_CRITICAL_ISSUES, and advances watermark.
+      const sha3 = repos.pushCommit("ok.ts", "export const ok = true;\n", "feat: safe change");
+      mockReply = "`NO_CRITICAL_ISSUES`";
+      const { ctx: ctx3, getSavedState: getSavedState3 } = makeContext(getSavedState());
+      const cleanResult = await handler.execute(cfg, ctx3);
+      expect(cleanResult.silent).toBe(true);
+      expect(cleanResult.output).toBeUndefined();
+      expect(cleanResult.summary).toContain("未发现严重问题");
+      expect(getSavedState3()).toMatchObject({ lastReviewedSha: sha3 });
+    } finally {
+      repos.cleanup();
+    }
+  }, 15_000);
+
+  test("supports manual range and date overrides without advancing watermark", async () => {
+    const repos = setupTempGitRepos();
+    try {
+      const cfg = validateCodeReviewConfig({
+        repoName: "demo-backend",
+        repoPath: repos.workDir,
+        branch: "main",
+        rangeMode: "watermark",
+      });
+      repos.pushCommit("a.ts", "export const a1 = 1;\n", "feat: a");
+      const sha2 = repos.pushCommit("b.ts", "export const b1 = 2;\n", "feat: b");
+
+      const mockAgent: AgentBridge = {
+        async ask() {
+          return "### 严重缺陷\n- **位置**：`b.ts`";
+        },
+      };
+
+      let preparedSeen = 0;
+      const rerunHandler = createCodeReviewHandler({
+        agent: mockAgent,
+        range: `${repos.initialSha}..${sha2}`,
+        onPrepared: (data) => {
+          preparedSeen = data.commits.length;
+        },
+      });
+      const { ctx: ctx1, getSavedState: getSavedState1 } = makeContext({ lastReviewedSha: sha2 });
+      const rerunResult = await rerunHandler.execute(cfg, ctx1);
+      expect(preparedSeen).toBe(2);
+      expect(rerunResult.output).toContain("严重缺陷");
+      expect(getSavedState1()).toEqual({ lastReviewedSha: sha2 });
+
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const dateHandler = createCodeReviewHandler({
+        agent: mockAgent,
+        date: todayStr,
+      });
+      const { ctx: ctx2, getSavedState: getSavedState2 } = makeContext({ lastReviewedSha: sha2 });
+      const dateResult = await dateHandler.execute(cfg, ctx2);
+      expect(dateResult.output).toContain("严重缺陷");
+      expect(getSavedState2()).toEqual({ lastReviewedSha: sha2 });
     } finally {
       repos.cleanup();
     }
