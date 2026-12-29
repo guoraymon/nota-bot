@@ -88,6 +88,8 @@ if (config.admin?.enabled) {
   });
   const adminServer = new AdminServer({
     reader: historyReader,
+    scheduler,
+    scheduleStore,
     host: config.admin.host,
     port: config.admin.port,
     token: config.admin.token,

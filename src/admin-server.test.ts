@@ -3,6 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AdminServer } from "./admin-server";
+import { OutboundDeliveryRegistry } from "./delivery";
+import { Scheduler } from "./scheduler/scheduler";
+import { ScheduleStore } from "./scheduler/store";
 import { SessionHistoryReader } from "./session-history";
 
 describe("AdminServer", () => {
@@ -89,5 +92,73 @@ describe("AdminServer", () => {
 
     const queryAuthRes = await fetch(`${url}/api/stats?token=secret-123`);
     expect(queryAuthRes.status).toBe(200);
+  });
+
+  test("serves schedule list, runs, pause/resume/run, and delete endpoints", async () => {
+    const reader = new SessionHistoryReader({ piSessionDir: piDir, claudeProjectDir: claudeDir });
+    const store = new ScheduleStore({ dbPath: ":memory:" });
+    const delivery = new OutboundDeliveryRegistry();
+    delivery.register("dingtalk", "main", { async send() {} });
+    const scheduler = new Scheduler({
+      store,
+      delivery,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    scheduler.registerHandler({
+      type: "demo",
+      validateConfig: (c) => c,
+      async execute() {
+        return { output: "done" };
+      },
+    });
+    store.saveJob({
+      id: "job_admin_1",
+      name: "Admin Test Job",
+      source: "chat",
+      taskType: "demo",
+      taskConfig: {},
+      targets: [{ channel: "dingtalk", channelKey: "main", isGroup: true, conversationId: "cid_1" }],
+      schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
+      timeoutMs: 60_000,
+      state: "active",
+      nextRunAt: Date.now() + 60_000,
+      consecutiveFailures: 0,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    server = new AdminServer({ reader, scheduler, scheduleStore: store, port: 0 });
+    const { url } = server.start();
+    try {
+      const listRes = await fetch(`${url}/api/schedules`);
+      expect(listRes.status).toBe(200);
+      const listData = (await listRes.json()) as { jobs: Array<{ id: string; state: string }> };
+      expect(listData.jobs).toHaveLength(1);
+      expect(listData.jobs[0]?.id).toBe("job_admin_1");
+
+      const pauseRes = await fetch(`${url}/api/schedules/job_admin_1/pause`, { method: "POST" });
+      expect(pauseRes.status).toBe(200);
+      expect(((await pauseRes.json()) as any).job.state).toBe("paused");
+
+      const resumeRes = await fetch(`${url}/api/schedules/job_admin_1/resume`, { method: "POST" });
+      expect(resumeRes.status).toBe(200);
+      expect(((await resumeRes.json()) as any).job.state).toBe("active");
+
+      const runRes = await fetch(`${url}/api/schedules/job_admin_1/run`, { method: "POST" });
+      expect(runRes.status).toBe(200);
+      await Bun.sleep(40);
+
+      const runsRes = await fetch(`${url}/api/schedules/job_admin_1/runs`);
+      expect(runsRes.status).toBe(200);
+      const runsData = (await runsRes.json()) as { runs: Array<{ status: string }> };
+      expect(runsData.runs.length).toBeGreaterThanOrEqual(1);
+
+      const delRes = await fetch(`${url}/api/schedules/job_admin_1`, { method: "DELETE" });
+      expect(delRes.status).toBe(200);
+      expect(store.getJob("job_admin_1")).toBeUndefined();
+    } finally {
+      await scheduler.stop();
+      store.close();
+    }
   });
 });

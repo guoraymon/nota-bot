@@ -53,6 +53,22 @@ export function renderAdminUi(): string {
     }
     .stat-pill b { color: var(--text); }
     .actions { display: flex; gap: 8px; }
+    .tabs { display: flex; gap: 6px; margin-left: 8px; }
+    .tab-btn {
+      border: 1px solid var(--border);
+      background: transparent;
+      color: var(--muted);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 13px;
+      font-weight: 500;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      background: var(--accent-soft);
+      border-color: var(--accent);
+      color: var(--accent);
+    }
     button {
       border: 1px solid var(--border);
       background: var(--panel);
@@ -65,6 +81,45 @@ export function renderAdminUi(): string {
     button:hover { background: var(--bg); }
     button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
     button.primary:hover { opacity: 0.92; }
+    button.danger { color: #b91c1c; border-color: #fecaca; }
+    button.danger:hover { background: #fef2f2; }
+    .badge.active, .badge.succeeded { background: #dcfce7; color: #166534; }
+    .badge.paused, .badge.silent, .badge.skipped { background: #fef3c7; color: #92400e; }
+    .badge.disabled, .badge.failed, .badge.timed_out { background: #fee2e2; color: #991b1b; }
+    .badge.archived, .badge.missed, .badge.running { background: #e5e7eb; color: #374151; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .kv { font-size: 13px; line-height: 1.5; color: var(--text); }
+    .kv b { color: var(--muted); font-weight: 500; margin-right: 6px; }
+    .run-item {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    .run-top { display: flex; justify-content: space-between; align-items: center; gap: 8px; font-size: 12px; }
+    .run-pre {
+      margin: 0;
+      padding: 8px 10px;
+      background: #f9fafb;
+      border-radius: 6px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 240px;
+      overflow-y: auto;
+    }
 
     main {
       flex: 1;
@@ -272,7 +327,11 @@ export function renderAdminUi(): string {
 <body>
   <header>
     <div class="brand">
-      <span>nota-bot 对话历史</span>
+      <span>nota-bot 管理后台</span>
+      <div class="tabs">
+        <button class="tab-btn active" id="tabHistory">对话历史</button>
+        <button class="tab-btn" id="tabSchedules">定时任务</button>
+      </div>
       <div class="stats" id="statsBar"></div>
     </div>
     <div class="actions">
@@ -281,7 +340,7 @@ export function renderAdminUi(): string {
     </div>
   </header>
 
-  <main>
+  <main id="historyView">
     <aside class="sidebar">
       <div class="filters">
         <input id="searchInput" type="search" placeholder="搜索会话 ID 或消息内容..." />
@@ -319,6 +378,34 @@ export function renderAdminUi(): string {
     </section>
   </main>
 
+  <main id="schedulesView" style="display:none">
+    <aside class="sidebar">
+      <div class="filters">
+        <div style="font-size:13px;font-weight:600">已注册定时任务</div>
+      </div>
+      <div class="session-list" id="jobList">
+        <div class="empty">暂无定时任务</div>
+      </div>
+    </aside>
+
+    <section class="detail">
+      <div class="detail-header" id="jobDetailHeader" style="display:none">
+        <div>
+          <div class="detail-title" id="jobDetailTitle"></div>
+          <div class="detail-sub" id="jobDetailSub"></div>
+        </div>
+        <div class="actions">
+          <button class="primary" id="jobRunBtn">立即运行</button>
+          <button id="jobToggleBtn">暂停</button>
+          <button class="danger" id="jobDeleteBtn">删除</button>
+        </div>
+      </div>
+      <div class="messages" id="jobDetailPane">
+        <div class="empty">请从左侧选择一个定时任务查看详情与运行记录</div>
+      </div>
+    </section>
+  </main>
+
   <div class="modal-backdrop" id="tokenModal">
     <div class="modal">
       <h3>需要访问口令</h3>
@@ -336,6 +423,9 @@ export function renderAdminUi(): string {
     const CHANNEL_LABEL = { dingtalk: "钉钉", qq: "QQ", task: "后台任务", other: "其他" };
 
     let activeSession = null;
+    let activeTab = "history";
+    let activeJobId = null;
+    let cachedJobs = [];
     let searchTimer = null;
 
     const $ = (id) => document.getElementById(id);
@@ -354,10 +444,13 @@ export function renderAdminUi(): string {
       $("tokenModal").classList.remove("open");
     }
 
-    async function apiFetch(path) {
+    async function apiFetch(path, options = {}) {
       const token = getToken();
-      const headers = token ? { Authorization: "Bearer " + token } : {};
-      const res = await fetch(path, { headers });
+      const headers = {
+        ...(options.headers || {}),
+        ...(token ? { Authorization: "Bearer " + token } : {}),
+      };
+      const res = await fetch(path, { ...options, headers });
       if (res.status === 401) {
         openTokenModal();
         throw new Error("Unauthorized");
@@ -518,8 +611,120 @@ export function renderAdminUi(): string {
       $("messagesPane").scrollTop = $("messagesPane").scrollHeight;
     }
 
+    function formatRule(rule) {
+      if (!rule) return "";
+      if (rule.type === "at") return "一次性 " + rule.at;
+      return "cron " + rule.expr + " (" + rule.timezone + ")";
+    }
+
+    async function loadJobs() {
+      const data = await apiFetch("/api/schedules");
+      cachedJobs = data.jobs || [];
+      const listEl = $("jobList");
+      if (cachedJobs.length === 0) {
+        listEl.innerHTML = '<div class="empty">暂无定时任务</div>';
+        $("jobDetailHeader").style.display = "none";
+        $("jobDetailPane").innerHTML = '<div class="empty">暂无定时任务</div>';
+        return;
+      }
+      listEl.innerHTML = cachedJobs
+        .map((j) => {
+          const isActive = activeJobId === j.id;
+          return (
+            '<div class="session-item' + (isActive ? " active" : "") + '" data-job-id="' + escapeHtml(j.id) + '">' +
+              '<div class="session-top">' +
+                '<div class="session-id">' + escapeHtml(j.name) + '</div>' +
+                '<div class="badges">' +
+                  '<span class="badge ' + escapeHtml(j.state) + '">' + escapeHtml(j.state) + '</span>' +
+                  '<span class="badge channel">' + escapeHtml(j.taskType) + '</span>' +
+                '</div>' +
+              '</div>' +
+              '<div class="session-preview">' + escapeHtml(formatRule(j.schedule)) + '</div>' +
+              '<div class="session-meta">' +
+                '<span>' + escapeHtml(j.source) + (j.lastStatus ? " · " + escapeHtml(j.lastStatus) : "") + '</span>' +
+                '<span>' + (j.nextRunAt ? "下次 " + escapeHtml(formatTime(j.nextRunAt)) : "无下次触发") + '</span>' +
+              '</div>' +
+            '</div>'
+          );
+        })
+        .join("");
+
+      listEl.querySelectorAll(".session-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          selectJob(el.getAttribute("data-job-id"));
+        });
+      });
+
+      if (activeJobId && cachedJobs.some((j) => j.id === activeJobId)) {
+        await selectJob(activeJobId);
+      }
+    }
+
+    async function selectJob(id) {
+      activeJobId = id;
+      const job = cachedJobs.find((j) => j.id === id);
+      if (!job) return;
+      document.querySelectorAll("#jobList .session-item").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-job-id") === id);
+      });
+
+      $("jobDetailHeader").style.display = "flex";
+      $("jobDetailTitle").textContent = job.name + " (" + job.id + ")";
+      $("jobDetailSub").textContent = [
+        "来源: " + job.source,
+        "类型: " + job.taskType,
+        "状态: " + job.state,
+        formatRule(job.schedule),
+        "连续失败: " + job.consecutiveFailures,
+      ].join(" · ");
+      $("jobToggleBtn").textContent = job.state === "active" ? "暂停" : "恢复";
+
+      const runsData = await apiFetch("/api/schedules/" + encodeURIComponent(id) + "/runs");
+      const runs = runsData.runs || [];
+      const infoHtml =
+        '<div class="card">' +
+          '<div class="kv"><b>推送目标</b>' + escapeHtml((job.targets || []).join(", ") || "无") + '</div>' +
+          '<div class="kv"><b>下次运行</b>' + escapeHtml(job.nextRunAt ? formatTime(job.nextRunAt) : "无") + '</div>' +
+          '<div class="kv"><b>任务配置</b><pre class="run-pre">' + escapeHtml(JSON.stringify(job.taskConfig || {}, null, 2)) + '</pre></div>' +
+        '</div>';
+
+      const runsHtml = runs.length === 0
+        ? '<div class="empty">暂无运行记录</div>'
+        : runs.map((r) => {
+            const detail = r.error
+              ? '<pre class="run-pre">' + escapeHtml(r.error) + '</pre>'
+              : r.output
+                ? '<details class="tool-box"><summary>查看输出</summary><pre class="run-pre">' + escapeHtml(r.output) + '</pre></details>'
+                : "";
+            return (
+              '<div class="run-item">' +
+                '<div class="run-top">' +
+                  '<div><span class="badge ' + escapeHtml(r.status) + '">' + escapeHtml(r.status) + '</span> ' + escapeHtml(r.trigger) + (r.missedCount ? " · 错过 " + r.missedCount + " 次" : "") + (r.skipReason ? " · " + escapeHtml(r.skipReason) : "") + '</div>' +
+                  '<span style="color:var(--muted)">' + escapeHtml(formatTime(r.scheduledAt)) + '</span>' +
+                '</div>' +
+                detail +
+              '</div>'
+            );
+          }).join("");
+
+      $("jobDetailPane").innerHTML = infoHtml + runsHtml;
+    }
+
+    function switchTab(tab) {
+      activeTab = tab;
+      $("tabHistory").classList.toggle("active", tab === "history");
+      $("tabSchedules").classList.toggle("active", tab === "schedules");
+      $("historyView").style.display = tab === "history" ? "grid" : "none";
+      $("schedulesView").style.display = tab === "schedules" ? "grid" : "none";
+      refreshAll();
+    }
+
     async function refreshAll() {
       try {
+        if (activeTab === "schedules") {
+          await loadJobs();
+          return;
+        }
         await Promise.all([loadStats(), loadSessions()]);
         if (activeSession) {
           await selectSession(activeSession.source, activeSession.id);
@@ -530,6 +735,32 @@ export function renderAdminUi(): string {
         }
       }
     }
+
+    $("tabHistory").addEventListener("click", () => switchTab("history"));
+    $("tabSchedules").addEventListener("click", () => switchTab("schedules"));
+    $("jobRunBtn").addEventListener("click", async () => {
+      if (!activeJobId) return;
+      await apiFetch("/api/schedules/" + encodeURIComponent(activeJobId) + "/run", { method: "POST" });
+      setTimeout(loadJobs, 500);
+    });
+    $("jobToggleBtn").addEventListener("click", async () => {
+      if (!activeJobId) return;
+      const job = cachedJobs.find((j) => j.id === activeJobId);
+      const action = job && job.state === "active" ? "pause" : "resume";
+      await apiFetch("/api/schedules/" + encodeURIComponent(activeJobId) + "/" + action, { method: "POST" });
+      await loadJobs();
+    });
+    $("jobDeleteBtn").addEventListener("click", async () => {
+      if (!activeJobId) return;
+      const job = cachedJobs.find((j) => j.id === activeJobId);
+      const tip = job && job.source === "config"
+        ? "该任务来自 config.json，删除后重启服务会重新同步。确认删除？"
+        : "确认删除该定时任务及其历史记录？";
+      if (!confirm(tip)) return;
+      await apiFetch("/api/schedules/" + encodeURIComponent(activeJobId), { method: "DELETE" });
+      activeJobId = null;
+      await loadJobs();
+    });
 
     $("refreshBtn").addEventListener("click", refreshAll);
     $("reloadDetailBtn").addEventListener("click", () => {
