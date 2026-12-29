@@ -15,7 +15,7 @@ export type DeliveryTarget =
   | {
       readonly channel: "qq";
       readonly channelKey?: string;
-      readonly isGroup: false;
+      readonly isGroup: boolean;
       readonly targetId: string;
       readonly systemPromptFile?: string;
     };

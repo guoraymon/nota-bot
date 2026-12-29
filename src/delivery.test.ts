@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { OutboundDeliveryRegistry, splitMarkdownChunks } from "./delivery";
+import { OutboundDeliveryRegistry, formatDeliveryTargetSummary, splitMarkdownChunks } from "./delivery";
 import type { DeliveryTarget } from "./scheduler/types";
 
 describe("splitMarkdownChunks", () => {
@@ -65,15 +65,27 @@ describe("OutboundDeliveryRegistry", () => {
       targetId: "openid_1",
     };
 
+    const qqGroup: DeliveryTarget = {
+      channel: "qq",
+      channelKey: "qq-main",
+      isGroup: true,
+      targetId: "group_openid_1",
+    };
+
     expect(registry.hasTarget(dtGroup)).toBe(true);
     expect(registry.hasTarget(dtC2cMissingUser)).toBe(false);
     expect(registry.hasTarget(qqC2c)).toBe(true);
+    expect(registry.hasTarget(qqGroup)).toBe(true);
+    expect(formatDeliveryTargetSummary(qqC2c)).toBe("qq:qq-main c2c:openid_1");
+    expect(formatDeliveryTargetSummary(qqGroup)).toBe("qq:qq-main group:group_openid_1");
 
-    const results = await registry.sendAll([dtGroup, qqC2c], "report");
+    const results = await registry.sendAll([dtGroup, qqC2c, qqGroup], "report");
     expect(sent).toEqual([{ key: "dingtalk:main", content: "report" }]);
-    expect(results).toHaveLength(2);
+    expect(results).toHaveLength(3);
     expect(results[0]?.ok).toBe(true);
     expect(results[1]?.ok).toBe(false);
     expect(results[1]?.error).toContain("quota exceeded");
+    expect(results[2]?.ok).toBe(false);
+    expect(results[2]?.error).toContain("quota exceeded");
   });
 });

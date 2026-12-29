@@ -35,6 +35,7 @@ stickers/*
 .claude/
 .memory/
 .schedule/
+.qq/
 
 # caches
 .eslintcache

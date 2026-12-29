@@ -150,5 +150,5 @@ export function formatDeliveryTargetSummary(target: DeliveryTarget): string {
       : `${prefix} c2c:${target.userId ?? "?"}`;
   }
   const prefix = target.channelKey ? `qq:${target.channelKey}` : "qq";
-  return `${prefix} c2c:${target.targetId}`;
+  return target.isGroup ? `${prefix} group:${target.targetId}` : `${prefix} c2c:${target.targetId}`;
 }
