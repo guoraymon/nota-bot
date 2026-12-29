@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isAbortError } from "./agent-bridge";
@@ -65,5 +65,33 @@ describe("ClaudeBridge AbortSignal", () => {
     const elapsed = Date.now() - start;
     expect(isAbortError(caught)).toBe(true);
     expect(elapsed).toBeLessThan(3_000);
+  });
+
+  it("isolates hashed prompt and settings files across instances sharing the same cwd", () => {
+    const dir = makeTempDir();
+    new ClaudeBridge({
+      bin: "non-existent-claude-bin",
+      cwd: dir,
+      workspacePrompt: "Prompt A for main agent",
+      allowedTools: ["Read", "Grep"],
+    });
+    new ClaudeBridge({
+      bin: "non-existent-claude-bin",
+      cwd: dir,
+      workspacePrompt: "Prompt B for review script",
+      allowedTools: ["Read", "Grep", "Bash(git log:*)"],
+    });
+
+    const files = readdirSync(join(dir, ".claude"));
+    const promptFiles = files.filter((f) => f.startsWith("system-prompt-") && f.endsWith(".md"));
+    const settingsFiles = files.filter((f) => f.startsWith("settings-") && f.endsWith(".json"));
+    expect(promptFiles).toHaveLength(2);
+    expect(settingsFiles).toHaveLength(2);
+    expect(files).not.toContain("system-prompt.md");
+    expect(files).not.toContain("settings.local.json");
+
+    const contents = promptFiles.map((f) => readFileSync(join(dir, ".claude", f), "utf8"));
+    expect(contents.some((c) => c.includes("Prompt A for main agent"))).toBe(true);
+    expect(contents.some((c) => c.includes("Prompt B for review script"))).toBe(true);
   });
 });

@@ -440,6 +440,62 @@ function splitChatBubbles(text: string): string[] {
   return [trimmed];
 }
 
+export function splitWebhookMessages(content: string, maxChars = 3500): string[] {
+  const bubbles = splitChatBubbles(content);
+  const result: string[] = [];
+  for (const bubble of bubbles) {
+    if (!bubble) continue;
+    if (bubble.length > maxChars) {
+      result.push(...splitMarkdownChunks(bubble, maxChars));
+    } else {
+      result.push(bubble);
+    }
+  }
+  return result;
+}
+
+export interface DeliverDingTalkReplyParams {
+  rawReply: string;
+  stickers?: StickerLibrary;
+  deliveryTarget?: Extract<DeliveryTarget, { channel: "dingtalk" }>;
+  sendWebhook: (text: string) => Promise<void>;
+  sendSticker: (stickerPath: string, stickerName?: string) => Promise<void>;
+  sendProactive?: (
+    target: Extract<DeliveryTarget, { channel: "dingtalk" }>,
+    content: string
+  ) => Promise<void>;
+  logScope?: string;
+  stickerDelayMs?: number;
+}
+
+export async function deliverDingTalkReply(params: DeliverDingTalkReplyParams): Promise<void> {
+  const extracted = params.stickers ? params.stickers.extract(params.rawReply) : { text: params.rawReply };
+  if (extracted.text) {
+    try {
+      await params.sendWebhook(extracted.text);
+    } catch (webhookErr) {
+      if (params.deliveryTarget && params.sendProactive) {
+        console.warn(
+          `${params.logScope ?? "[DingTalk]"} webhook reply failed, falling back to proactive send:`,
+          webhookErr
+        );
+        await params.sendProactive(params.deliveryTarget, params.rawReply);
+        return;
+      }
+      throw webhookErr;
+    }
+  }
+  if (extracted.stickerPath) {
+    if (extracted.text) {
+      const delayMs = params.stickerDelayMs ?? 450 + Math.floor(Math.random() * 350);
+      if (delayMs > 0) {
+        await Bun.sleep(delayMs);
+      }
+    }
+    await params.sendSticker(extracted.stickerPath, extracted.stickerName);
+  }
+}
+
 interface OutboundLogMeta {
   logger: DingTalkLogger;
   sessionId: string;
@@ -453,7 +509,7 @@ async function replyViaWebhook(
   atUserId: string | undefined,
   logMeta: OutboundLogMeta
 ): Promise<void> {
-  const bubbles = splitChatBubbles(content);
+  const bubbles = splitWebhookMessages(content);
   for (let i = 0; i < bubbles.length; i++) {
     if (i > 0) {
       const delayMs = 450 + Math.floor(Math.random() * 400);
@@ -736,48 +792,49 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
         : undefined;
 
     const sendReply = async (rawReply: string) => {
-      const extracted = options.stickers ? options.stickers.extract(rawReply) : { text: rawReply };
-      if (extracted.text) {
-        await replyViaWebhook(webhook, extracted.text, atUserId, logMeta);
-      }
-      if (extracted.stickerPath) {
-        if (extracted.text) {
-          await Bun.sleep(450 + Math.floor(Math.random() * 350));
-        }
-        const imgStartedAt = Date.now();
-        try {
-          await sendImage({
-            robotCode,
-            isGroup,
-            userId,
-            conversationId: data.conversationId,
-            filePath: extracted.stickerPath,
-          });
-          logger.log({
-            type: "outbound_image",
-            sessionId,
-            conversationId: data.conversationId,
-            isGroup,
-            stickerName: extracted.stickerName,
-            filePath: extracted.stickerPath,
-            ok: true,
-            durationMs: Date.now() - imgStartedAt,
-          });
-        } catch (imgErr) {
-          logger.log({
-            type: "outbound_image",
-            sessionId,
-            conversationId: data.conversationId,
-            isGroup,
-            stickerName: extracted.stickerName,
-            filePath: extracted.stickerPath,
-            ok: false,
-            error: imgErr instanceof Error ? imgErr.message : String(imgErr),
-            durationMs: Date.now() - imgStartedAt,
-          });
-          console.error(`${logScope} failed to send sticker (${extracted.stickerName}):`, imgErr);
-        }
-      }
+      await deliverDingTalkReply({
+        rawReply,
+        stickers: options.stickers,
+        deliveryTarget,
+        logScope,
+        sendWebhook: (text) => replyViaWebhook(webhook, text, atUserId, logMeta),
+        sendProactive,
+        sendSticker: async (filePath, stickerName) => {
+          const imgStartedAt = Date.now();
+          try {
+            await sendImage({
+              robotCode,
+              isGroup,
+              userId,
+              conversationId: data.conversationId,
+              filePath,
+            });
+            logger.log({
+              type: "outbound_image",
+              sessionId,
+              conversationId: data.conversationId,
+              isGroup,
+              stickerName,
+              filePath,
+              ok: true,
+              durationMs: Date.now() - imgStartedAt,
+            });
+          } catch (imgErr) {
+            logger.log({
+              type: "outbound_image",
+              sessionId,
+              conversationId: data.conversationId,
+              isGroup,
+              stickerName,
+              filePath,
+              ok: false,
+              error: imgErr instanceof Error ? imgErr.message : String(imgErr),
+              durationMs: Date.now() - imgStartedAt,
+            });
+            console.error(`${logScope} failed to send sticker (${stickerName}):`, imgErr);
+          }
+        },
+      });
     };
 
     const downloadedImages: string[] = [];

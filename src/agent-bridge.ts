@@ -11,6 +11,21 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof TaskAbortedError || (err instanceof Error && err.name === "AbortError");
 }
 
+export function killProcessTree(proc: Bun.Subprocess): void {
+  if (process.platform === "win32" && proc.pid) {
+    try {
+      Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
+        stdout: "ignore",
+        stderr: "ignore",
+      });
+      return;
+    } catch {
+      // fall through to proc.kill()
+    }
+  }
+  proc.kill();
+}
+
 export interface AgentActorContext {
   channel: "qq" | "dingtalk" | "other";
   isGroup: boolean;

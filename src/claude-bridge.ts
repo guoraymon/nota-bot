@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
+import { killProcessTree, TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
 import type { SafetyGuard } from "./safety";
 
 export interface ClaudeBridgeOptions {
@@ -57,21 +57,6 @@ const DEFAULT_DENY_TOOLS = [
   "WebSearch",
 ] as const;
 
-function killProcessTree(proc: Bun.Subprocess): void {
-  if (process.platform === "win32" && proc.pid) {
-    try {
-      Bun.spawnSync(["taskkill", "/PID", String(proc.pid), "/T", "/F"], {
-        stdout: "ignore",
-        stderr: "ignore",
-      });
-      return;
-    } catch {
-      // fall through to proc.kill()
-    }
-  }
-  proc.kill();
-}
-
 export class ClaudeBridge implements AgentBridge {
   private readonly bin: string;
   private readonly cwd: string;
@@ -85,6 +70,7 @@ export class ClaudeBridge implements AgentBridge {
   private readonly maxTurns?: number;
   private readonly safety?: SafetyGuard;
   private readonly workspacePrompt?: string;
+  private readonly localSettingsPath: string;
   private readonly defaultSystemPromptPath?: string;
   private readonly mergedPromptCache = new Map<string, string>();
   private readonly queues = new Map<string, Promise<unknown>>();
@@ -104,8 +90,8 @@ export class ClaudeBridge implements AgentBridge {
     this.safety = options.safety;
     this.workspacePrompt = options.workspacePrompt;
 
-    this.writeLocalSettings();
-    this.defaultSystemPromptPath = this.writeMergedSystemPrompt(this.defaultPersonaFile, "system-prompt.md");
+    this.localSettingsPath = this.writeLocalSettings();
+    this.defaultSystemPromptPath = this.writeMergedSystemPrompt(this.defaultPersonaFile);
     this.loadSessions();
   }
 
@@ -143,11 +129,7 @@ export class ClaudeBridge implements AgentBridge {
     );
   }
 
-  private get localSettingsPath(): string {
-    return join(this.claudeDir, "settings.local.json");
-  }
-
-  private writeLocalSettings(): void {
+  private writeLocalSettings(): string {
     mkdirSync(this.claudeDir, { recursive: true });
     const pathPatterns = [...DEFAULT_DENY_PATH_PATTERNS, ...this.denyPatterns];
     const readToolRules = pathPatterns.flatMap((pattern) => [
@@ -163,14 +145,16 @@ export class ClaudeBridge implements AgentBridge {
         deny: [...denyTools, ...readToolRules],
       },
     };
-    writeFileSync(
-      this.localSettingsPath,
-      JSON.stringify(settings, null, 2) + "\n",
-      "utf8"
-    );
+    const serialized = JSON.stringify(settings, null, 2) + "\n";
+    const hash = createHash("sha256").update(serialized).digest("hex").slice(0, 12);
+    const outPath = join(this.claudeDir, `settings-${hash}.json`);
+    if (!existsSync(outPath) || readFileSync(outPath, "utf8") !== serialized) {
+      writeFileSync(outPath, serialized, "utf8");
+    }
+    return outPath;
   }
 
-  private writeMergedSystemPrompt(personaFile: string | undefined, filename: string): string | undefined {
+  private writeMergedSystemPrompt(personaFile: string | undefined): string | undefined {
     const sections: string[] = [];
 
     if (personaFile) {
@@ -191,9 +175,13 @@ export class ClaudeBridge implements AgentBridge {
       return undefined;
     }
 
+    const content = nonEmpty.join("\n\n---\n\n") + "\n";
+    const hash = createHash("sha256").update(content).digest("hex").slice(0, 12);
     mkdirSync(this.claudeDir, { recursive: true });
-    const outPath = join(this.claudeDir, filename);
-    writeFileSync(outPath, nonEmpty.join("\n\n---\n\n") + "\n", "utf8");
+    const outPath = join(this.claudeDir, `system-prompt-${hash}.md`);
+    if (!existsSync(outPath) || readFileSync(outPath, "utf8") !== content) {
+      writeFileSync(outPath, content, "utf8");
+    }
     return outPath;
   }
 
@@ -205,8 +193,7 @@ export class ClaudeBridge implements AgentBridge {
     if (cached) {
       return cached;
     }
-    const hash = createHash("sha256").update(overridePersonaFile).digest("hex").slice(0, 8);
-    const outPath = this.writeMergedSystemPrompt(overridePersonaFile, `system-prompt-${hash}.md`);
+    const outPath = this.writeMergedSystemPrompt(overridePersonaFile);
     if (outPath) {
       this.mergedPromptCache.set(overridePersonaFile, outPath);
     }
@@ -309,9 +296,7 @@ export class ClaudeBridge implements AgentBridge {
     }
 
     const effectiveCwd = options.cwd ? resolve(options.cwd) : this.cwd;
-    if (options.cwd) {
-      args.push("--settings", this.localSettingsPath);
-    }
+    args.push("--settings", this.localSettingsPath);
 
     const extraDirs = new Set(options.cwd ? [] : this.allowedPaths);
     const images = (options.images ?? []).map((p) => resolve(p));

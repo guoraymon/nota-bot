@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, rmSync } from "node:fs";
 import { join, resolve } from "node:path";
-import type { AgentBridge } from "../agent-bridge";
+import { killProcessTree, type AgentBridge } from "../agent-bridge";
 import type { McpToolDefinition } from "../mcp/host-tool-server";
 import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_TIMEZONE } from "../scheduler/rules";
 import type { ScheduledJob, ScheduledRun, TaskExecutionContext, TaskExecutionResult, TaskHandler } from "../scheduler/types";
@@ -116,13 +116,13 @@ async function runGit(
   let aborted = false;
   const onAbort = () => {
     aborted = true;
-    proc.kill();
+    killProcessTree(proc);
   };
   signal?.addEventListener("abort", onAbort, { once: true });
 
   const timer = setTimeout(() => {
     timedOut = true;
-    proc.kill();
+    killProcessTree(proc);
   }, timeoutMs);
 
   try {

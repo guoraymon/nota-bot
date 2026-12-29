@@ -1,5 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { extractDingTalkInput, resolveDingTalkRawContent } from "./dingtalk";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  deliverDingTalkReply,
+  extractDingTalkInput,
+  resolveDingTalkRawContent,
+  splitWebhookMessages,
+} from "./dingtalk";
+import { StickerLibrary } from "./stickers";
 
 describe("extractDingTalkInput", () => {
   test("extracts plain text message", () => {
@@ -270,5 +279,100 @@ describe("resolveDingTalkRawContent", () => {
     expect(resolveDingTalkRawContent({ text: "", downloadCodes: [] })).toBe(
       "（仅 @ 了你，没有附带文字内容）"
     );
+  });
+});
+
+describe("splitWebhookMessages", () => {
+  test("preserves short chat bubbles and splits oversized markdown", () => {
+    expect(splitWebhookMessages("好呀\n\n我马上帮你查")).toEqual(["好呀", "我马上帮你查"]);
+
+    const section = "## 风险点\n" + "内容行\n".repeat(120);
+    const longMd = `${section}\n${section}\n${section}`;
+    const chunks = splitWebhookMessages(longMd, 500);
+    expect(chunks.length).toBeGreaterThan(1);
+    for (const chunk of chunks) {
+      expect(chunk.length).toBeLessThanOrEqual(500);
+    }
+  });
+});
+
+describe("deliverDingTalkReply", () => {
+  test("sends text via webhook and sticker separately on success", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-dt-sticker-"));
+    try {
+      writeFileSync(join(dir, "ok.png"), "fake-png");
+      const stickers = new StickerLibrary(dir);
+      const calls: string[] = [];
+      await deliverDingTalkReply({
+        rawReply: "收到啦\n[sticker:ok]",
+        stickers,
+        stickerDelayMs: 0,
+        sendWebhook: async (text) => {
+          calls.push(`webhook:${text}`);
+        },
+        sendSticker: async (_path, name) => {
+          calls.push(`sticker:${name}`);
+        },
+        sendProactive: async () => {
+          calls.push("proactive");
+        },
+        deliveryTarget: {
+          channel: "dingtalk",
+          isGroup: true,
+          conversationId: "cid_1",
+        },
+      });
+      expect(calls).toEqual(["webhook:收到啦", "sticker:ok"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("falls back to sendProactive with rawReply when webhook fails without duplicating sticker", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-dt-sticker-"));
+    try {
+      writeFileSync(join(dir, "ok.png"), "fake-png");
+      const stickers = new StickerLibrary(dir);
+      const calls: string[] = [];
+      await deliverDingTalkReply({
+        rawReply: "审查报告正文\n[sticker:ok]",
+        stickers,
+        stickerDelayMs: 0,
+        sendWebhook: async () => {
+          throw new Error("webhook expired");
+        },
+        sendSticker: async () => {
+          calls.push("sticker");
+        },
+        sendProactive: async (_target, content) => {
+          calls.push(`proactive:${content}`);
+        },
+        deliveryTarget: {
+          channel: "dingtalk",
+          isGroup: true,
+          conversationId: "cid_1",
+        },
+      });
+      expect(calls).toEqual(["proactive:审查报告正文\n[sticker:ok]"]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rethrows webhook error when no deliveryTarget fallback is available", async () => {
+    let caught: unknown;
+    try {
+      await deliverDingTalkReply({
+        rawReply: "hello",
+        sendWebhook: async () => {
+          throw new Error("webhook down");
+        },
+        sendSticker: async () => {},
+      });
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(Error);
+    expect((caught as Error).message).toBe("webhook down");
   });
 });

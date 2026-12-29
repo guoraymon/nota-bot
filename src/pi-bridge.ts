@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { AgentAskOptions, AgentBridge } from "./agent-bridge";
+import { killProcessTree, TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
 import type { SafetyGuard } from "./safety";
 
 export interface PiMcpServerConfig {
@@ -197,6 +197,10 @@ export class PiBridge implements AgentBridge {
       return Promise.resolve(inbound.replyText ?? "这个话题不太方便聊。");
     }
 
+    if (options.signal?.aborted) {
+      return Promise.reject(new TaskAbortedError());
+    }
+
     if (options.ephemeral) {
       return this.run(sessionId, prompt, options);
     }
@@ -210,16 +214,22 @@ export class PiBridge implements AgentBridge {
       .then(() => this.run(effectiveSessionId, prompt, options));
 
     this.queues.set(sessionId, task);
-    task.finally(() => {
-      if (this.queues.get(sessionId) === task) {
-        this.queues.delete(sessionId);
-      }
-    });
+    task
+      .finally(() => {
+        if (this.queues.get(sessionId) === task) {
+          this.queues.delete(sessionId);
+        }
+      })
+      .catch(() => undefined);
 
     return task;
   }
 
-  private async describeImages(images: string[]): Promise<string> {
+  private async describeImages(images: string[], signal?: AbortSignal): Promise<string> {
+    if (signal?.aborted) {
+      throw new TaskAbortedError();
+    }
+
     const cacheKey = this.hashImages(images);
     const cached = this.visionCache.get(cacheKey);
     if (cached) {
@@ -248,9 +258,16 @@ export class PiBridge implements AgentBridge {
     });
 
     let timedOut = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(proc);
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
     const timer = setTimeout(() => {
       timedOut = true;
-      proc.kill();
+      killProcessTree(proc);
     }, this.timeoutMs);
 
     try {
@@ -260,6 +277,9 @@ export class PiBridge implements AgentBridge {
         proc.exited,
       ]);
 
+      if (aborted || signal?.aborted) {
+        throw new TaskAbortedError();
+      }
       if (timedOut) {
         throw new Error(`pi vision timed out after ${this.timeoutMs}ms`);
       }
@@ -276,14 +296,22 @@ export class PiBridge implements AgentBridge {
       this.saveVisionCache();
       return summary;
     } finally {
+      signal?.removeEventListener("abort", onAbort);
       clearTimeout(timer);
     }
   }
 
   private async run(sessionId: string, prompt: string, options: PiAskOptions): Promise<string> {
+    if (options.signal?.aborted) {
+      throw new TaskAbortedError();
+    }
+
     let effectivePrompt = prompt;
     if (options.images && options.images.length > 0) {
-      const summary = await this.describeImages(options.images);
+      const summary = await this.describeImages(options.images, options.signal);
+      if (options.signal?.aborted) {
+        throw new TaskAbortedError();
+      }
       effectivePrompt = [
         `[用户发送了 ${options.images.length} 张图片，识图摘要如下]`,
         summary,
@@ -342,9 +370,16 @@ export class PiBridge implements AgentBridge {
     });
 
     let timedOut = false;
+    let aborted = false;
+    const onAbort = () => {
+      aborted = true;
+      killProcessTree(proc);
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+
     const timer = setTimeout(() => {
       timedOut = true;
-      proc.kill();
+      killProcessTree(proc);
     }, this.timeoutMs);
 
     try {
@@ -353,6 +388,10 @@ export class PiBridge implements AgentBridge {
         new Response(proc.stderr).text(),
         proc.exited,
       ]);
+
+      if (aborted || options.signal?.aborted) {
+        throw new TaskAbortedError();
+      }
 
       if (timedOut) {
         throw new Error(`pi CLI timed out after ${this.timeoutMs}ms`);
@@ -375,6 +414,7 @@ export class PiBridge implements AgentBridge {
       }
       return reply;
     } finally {
+      options.signal?.removeEventListener("abort", onAbort);
       clearTimeout(timer);
     }
   }
