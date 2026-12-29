@@ -53,6 +53,7 @@ export interface DingTalkRobotMessage {
   conversationType?: string;
   conversationId?: string;
   conversationTitle?: string;
+  isInAtList?: boolean;
   msgtype?: string;
   robotCode?: string;
   senderId?: string;
@@ -358,6 +359,17 @@ function extractRepliedMessage(replied: DingTalkRepliedMsg): { quoteBlock: strin
 }
 
 const PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop", "/id"]);
+const DEFAULT_IMAGE_ONLY_PROMPT = "请查看这张图片并回复我。";
+const DEFAULT_BARE_MENTION_PROMPT = "（仅 @ 了你，没有附带文字内容）";
+
+export function resolveDingTalkRawContent(parsed: { text: string; downloadCodes: string[] }): string {
+  if (parsed.text) return parsed.text;
+  return parsed.downloadCodes.length > 0 ? DEFAULT_IMAGE_ONLY_PROMPT : DEFAULT_BARE_MENTION_PROMPT;
+}
+
+function isGroupMention(data: DingTalkRobotMessage): boolean {
+  return data.conversationType === "2" && data.isInAtList !== false;
+}
 
 export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string; downloadCodes: string[] } | undefined {
   if (data.msgtype === "text") {
@@ -374,7 +386,9 @@ export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string
         };
       }
     }
-    if (!text) return undefined;
+    if (!text) {
+      return isGroupMention(data) ? { text: "", downloadCodes: [] } : undefined;
+    }
     return { text, downloadCodes: [] };
   }
   if (data.msgtype === "picture") {
@@ -384,7 +398,7 @@ export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string
   if (data.msgtype === "richText" && Array.isArray(data.content?.richText)) {
     const { texts, downloadCodes } = extractRichText(data.content.richText);
     if (texts.length === 0 && downloadCodes.length === 0) {
-      return undefined;
+      return isGroupMention(data) ? { text: "", downloadCodes: [] } : undefined;
     }
     return { text: texts.join("\n"), downloadCodes };
   }
@@ -654,7 +668,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     }
 
     const robotCode = data.robotCode ?? options.clientId;
-    const rawContent = parsed.text || "请查看这张图片并回复我。";
+    const rawContent = resolveDingTalkRawContent(parsed);
     const senderName = data.senderNick ?? userId;
     const safeGroupId = data.conversationId
       ?.replace(/[^a-zA-Z0-9_-]/g, "_")

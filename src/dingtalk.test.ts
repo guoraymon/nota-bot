@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { extractDingTalkInput } from "./dingtalk";
+import { extractDingTalkInput, resolveDingTalkRawContent } from "./dingtalk";
 
 describe("extractDingTalkInput", () => {
   test("extracts plain text message", () => {
@@ -205,5 +205,70 @@ describe("extractDingTalkInput", () => {
         })
       ).toEqual({ text: cmd, downloadCodes: [] });
     }
+  });
+
+  test("accepts bare @-mention in group chat for text and richText", () => {
+    expect(
+      extractDingTalkInput({
+        conversationType: "2",
+        isInAtList: true,
+        msgtype: "text",
+        text: { content: " " },
+      })
+    ).toEqual({ text: "", downloadCodes: [] });
+
+    expect(
+      extractDingTalkInput({
+        conversationType: "2",
+        msgtype: "text",
+        text: { content: "" },
+      })
+    ).toEqual({ text: "", downloadCodes: [] });
+
+    expect(
+      extractDingTalkInput({
+        conversationType: "2",
+        isInAtList: true,
+        msgtype: "richText",
+        content: { richText: [{ text: " " }] },
+      })
+    ).toEqual({ text: "", downloadCodes: [] });
+  });
+
+  test("ignores empty text when not a group @-mention", () => {
+    expect(
+      extractDingTalkInput({
+        conversationType: "2",
+        isInAtList: false,
+        msgtype: "text",
+        text: { content: " " },
+      })
+    ).toBeUndefined();
+
+    expect(
+      extractDingTalkInput({
+        conversationType: "1",
+        msgtype: "text",
+        text: { content: "   " },
+      })
+    ).toBeUndefined();
+  });
+});
+
+describe("resolveDingTalkRawContent", () => {
+  test("returns text as-is when present", () => {
+    expect(resolveDingTalkRawContent({ text: "你好", downloadCodes: [] })).toBe("你好");
+  });
+
+  test("uses image fallback when text is empty and downloadCodes are present", () => {
+    expect(resolveDingTalkRawContent({ text: "", downloadCodes: ["code_1"] })).toBe(
+      "请查看这张图片并回复我。"
+    );
+  });
+
+  test("uses bare @-mention fallback when text and downloadCodes are empty", () => {
+    expect(resolveDingTalkRawContent({ text: "", downloadCodes: [] })).toBe(
+      "（仅 @ 了你，没有附带文字内容）"
+    );
   });
 });
