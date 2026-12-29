@@ -195,3 +195,40 @@ export function extractDingTalkInput(data: DingTalkRobotMessage): { text: string
   }
   return undefined;
 }
+
+export interface DingTalkBatchItem<TMeta = unknown> {
+  parsed: { text: string; downloadCodes: string[] };
+  meta: TMeta;
+}
+
+/**
+ * Merge a burst of DingTalk messages from the same sender in the same chat.
+ * Uses the latest item's metadata (e.g. freshest sessionWebhook) while joining texts
+ * and preserving all image downloadCodes in order.
+ */
+export function mergeDingTalkBatch<TMeta>(
+  items: readonly DingTalkBatchItem<TMeta>[]
+): { rawContent: string; downloadCodes: string[]; latest: TMeta } {
+  if (items.length === 0) {
+    throw new Error("Cannot merge an empty DingTalk batch");
+  }
+  const texts: string[] = [];
+  const downloadCodes: string[] = [];
+  for (const item of items) {
+    if (item.parsed.text.trim()) {
+      texts.push(item.parsed.text.trim());
+    }
+    if (item.parsed.downloadCodes.length > 0) {
+      downloadCodes.push(...item.parsed.downloadCodes);
+    }
+  }
+  const rawContent = resolveDingTalkRawContent({
+    text: texts.join("\n"),
+    downloadCodes,
+  });
+  return {
+    rawContent,
+    downloadCodes,
+    latest: items[items.length - 1]!.meta,
+  };
+}

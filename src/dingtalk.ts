@@ -12,15 +12,19 @@ import {
 import { createDingTalkLogger, sanitizeInboundPayload, type DingTalkLogger } from "./dingtalk-logger";
 import {
   extractDingTalkInput,
+  mergeDingTalkBatch,
   PASSTHROUGH_COMMANDS,
   resolveDingTalkRawContent,
+  type DingTalkBatchItem,
   type DingTalkRobotMessage,
 } from "./dingtalk-parser";
+import { MessageBatcher } from "./message-batcher";
 import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
 
 export {
   extractDingTalkInput,
+  mergeDingTalkBatch,
   resolveDingTalkRawContent,
   splitWebhookMessages,
   type DingTalkRobotMessage,
@@ -34,6 +38,7 @@ export interface DingTalkBotOptions {
   systemPromptFile?: string;
   stickers?: StickerLibrary;
   ownerIds?: readonly string[];
+  debounceMs?: number;
 }
 
 export interface DeliverDingTalkReplyParams {
@@ -249,6 +254,129 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     }
   };
 
+  interface PendingDingTalkMeta {
+    data: DingTalkRobotMessage;
+    webhook: string;
+    userId: string;
+    senderName: string;
+    isGroup: boolean;
+    isOwner: boolean;
+    robotCode: string;
+    sessionId: string;
+    atUserId?: string;
+    logMeta: OutboundLogMeta;
+    logScope: string;
+    deliveryTarget?: Extract<DeliveryTarget, { channel: "dingtalk" }>;
+  }
+
+  const createSendReply = (meta: PendingDingTalkMeta) => async (rawReply: string) => {
+    await deliverDingTalkReply({
+      rawReply,
+      stickers: options.stickers,
+      deliveryTarget: meta.deliveryTarget,
+      logScope: meta.logScope,
+      sendWebhook: (text) => replyViaWebhook(meta.webhook, text, meta.atUserId, meta.logMeta),
+      sendProactive,
+      sendSticker: async (filePath, stickerName) => {
+        const imgStartedAt = Date.now();
+        try {
+          await sendImage({
+            robotCode: meta.robotCode,
+            isGroup: meta.isGroup,
+            userId: meta.userId,
+            conversationId: meta.data.conversationId,
+            filePath,
+          });
+          logger.log({
+            type: "outbound_image",
+            sessionId: meta.sessionId,
+            conversationId: meta.data.conversationId,
+            isGroup: meta.isGroup,
+            stickerName,
+            filePath,
+            ok: true,
+            durationMs: Date.now() - imgStartedAt,
+          });
+        } catch (imgErr) {
+          logger.log({
+            type: "outbound_image",
+            sessionId: meta.sessionId,
+            conversationId: meta.data.conversationId,
+            isGroup: meta.isGroup,
+            stickerName,
+            filePath,
+            ok: false,
+            error: imgErr instanceof Error ? imgErr.message : String(imgErr),
+            durationMs: Date.now() - imgStartedAt,
+          });
+          console.error(`${meta.logScope} failed to send sticker (${stickerName}):`, imgErr);
+        }
+      },
+    });
+  };
+
+  const dispatchBatch = async (
+    rawContent: string,
+    downloadCodes: string[],
+    meta: PendingDingTalkMeta,
+    batchCount = 1
+  ) => {
+    const isCommand = PASSTHROUGH_COMMANDS.has(rawContent);
+    const prompt = meta.isGroup && !isCommand ? `[群成员 ${meta.senderName}]: ${rawContent}` : rawContent;
+    console.log(
+      `${meta.logScope} ${meta.senderName}: ${rawContent}${
+        downloadCodes.length > 0 ? ` [${downloadCodes.length} image(s)]` : ""
+      }${batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""}`
+    );
+
+    const sendReply = createSendReply(meta);
+    const downloadedImages: string[] = [];
+    try {
+      for (const code of downloadCodes) {
+        downloadedImages.push(await downloadImage(code, meta.robotCode));
+      }
+      const reply = await options.agent.ask(meta.sessionId, prompt, {
+        systemPromptFile: options.systemPromptFile,
+        onProgress: sendReply,
+        images: downloadedImages.length > 0 ? downloadedImages : undefined,
+        actor: {
+          channel: "dingtalk",
+          isGroup: meta.isGroup,
+          userId: meta.userId,
+          isOwner: meta.isOwner,
+          deliveryTarget: meta.deliveryTarget,
+        },
+      });
+      await sendReply(reply);
+    } catch (err) {
+      console.error(`${meta.logScope} agent bridge error for ${meta.userId}:`, err);
+      try {
+        await replyViaWebhook(meta.webhook, "抱歉，处理消息时出错了，请稍后再试。", meta.atUserId, meta.logMeta);
+      } catch (replyErr) {
+        console.error(`${meta.logScope} failed to send error reply:`, replyErr);
+      }
+    } finally {
+      for (const imgPath of downloadedImages) {
+        try {
+          rmSync(imgPath, { force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
+    }
+  };
+
+  const batcher = new MessageBatcher<DingTalkBatchItem<PendingDingTalkMeta>>({
+    debounceMs: options.debounceMs ?? 1500,
+    onFlush: async (_key, items) => {
+      const merged = mergeDingTalkBatch(items);
+      await dispatchBatch(merged.rawContent, merged.downloadCodes, merged.latest, items.length);
+    },
+    onError: (key, err) => {
+      console.error(`[DingTalk] batch flush error for ${key}:`, err);
+    },
+  });
+
   client.registerCallbackListener(TOPIC_ROBOT, async (res: DWClientDownStream) => {
     // Ack immediately so DingTalk does not retry while pi is processing.
     client.socketCallBackResponse(res.headers.messageId, {});
@@ -319,7 +447,6 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       .replace(/^[^a-zA-Z0-9]+|[^a-zA-Z0-9]+$/g, "");
     const sessionId = isGroup ? `dingtalk-group-${safeGroupId || "default"}` : `dingtalk-c2c-${userId}`;
     const isCommand = PASSTHROUGH_COMMANDS.has(rawContent);
-    const prompt = isGroup && !isCommand ? `[群成员 ${senderName}]: ${rawContent}` : rawContent;
     const atUserId = isGroup ? data.senderStaffId : undefined;
     const logMeta: OutboundLogMeta = {
       logger,
@@ -330,11 +457,9 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     const logScope = isGroup
       ? `[DingTalk Group ${data.conversationTitle ?? safeGroupId}]`
       : "[DingTalk C2C]";
-    console.log(
-      `${logScope} ${senderName}: ${rawContent}${parsed.downloadCodes.length > 0 ? ` [${parsed.downloadCodes.length} image(s)]` : ""}`
-    );
 
     if (rawContent === "/id") {
+      console.log(`${logScope} ${senderName}: ${rawContent}`);
       const lines = isGroup
         ? [
             "当前钉钉群聊投递标识：",
@@ -379,96 +504,42 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
           }
         : undefined;
 
-    const sendReply = async (rawReply: string) => {
-      await deliverDingTalkReply({
-        rawReply,
-        stickers: options.stickers,
-        deliveryTarget,
-        logScope,
-        sendWebhook: (text) => replyViaWebhook(webhook, text, atUserId, logMeta),
-        sendProactive,
-        sendSticker: async (filePath, stickerName) => {
-          const imgStartedAt = Date.now();
-          try {
-            await sendImage({
-              robotCode,
-              isGroup,
-              userId,
-              conversationId: data.conversationId,
-              filePath,
-            });
-            logger.log({
-              type: "outbound_image",
-              sessionId,
-              conversationId: data.conversationId,
-              isGroup,
-              stickerName,
-              filePath,
-              ok: true,
-              durationMs: Date.now() - imgStartedAt,
-            });
-          } catch (imgErr) {
-            logger.log({
-              type: "outbound_image",
-              sessionId,
-              conversationId: data.conversationId,
-              isGroup,
-              stickerName,
-              filePath,
-              ok: false,
-              error: imgErr instanceof Error ? imgErr.message : String(imgErr),
-              durationMs: Date.now() - imgStartedAt,
-            });
-            console.error(`${logScope} failed to send sticker (${stickerName}):`, imgErr);
-          }
-        },
-      });
+    const meta: PendingDingTalkMeta = {
+      data,
+      webhook,
+      userId,
+      senderName,
+      isGroup,
+      isOwner: Boolean(
+        (data.senderStaffId && ownerSet.has(data.senderStaffId)) ||
+          (data.senderId && ownerSet.has(data.senderId))
+      ),
+      robotCode,
+      sessionId,
+      atUserId,
+      logMeta,
+      logScope,
+      deliveryTarget,
     };
 
-    const downloadedImages: string[] = [];
-    try {
-      for (const code of parsed.downloadCodes) {
-        downloadedImages.push(await downloadImage(code, robotCode));
-      }
-      const reply = await options.agent.ask(sessionId, prompt, {
-        systemPromptFile: options.systemPromptFile,
-        onProgress: sendReply,
-        images: downloadedImages.length > 0 ? downloadedImages : undefined,
-        actor: {
-          channel: "dingtalk",
-          isGroup,
-          userId,
-          isOwner: Boolean(
-            (data.senderStaffId && ownerSet.has(data.senderStaffId)) ||
-              (data.senderId && ownerSet.has(data.senderId))
-          ),
-          deliveryTarget,
-        },
-      });
-      await sendReply(reply);
-    } catch (err) {
-      console.error(`${logScope} agent bridge error for ${userId}:`, err);
-      try {
-        await replyViaWebhook(webhook, "抱歉，处理消息时出错了，请稍后再试。", atUserId, logMeta);
-      } catch (replyErr) {
-        console.error(`${logScope} failed to send error reply:`, replyErr);
-      }
-    } finally {
-      for (const imgPath of downloadedImages) {
-        try {
-          rmSync(imgPath, { force: true });
-        } catch {
-          // ignore cleanup errors
-        }
-      }
+    const batchKey = `${sessionId}::${userId}`;
+    if (isCommand) {
+      batcher.cancel(batchKey);
+      await dispatchBatch(rawContent, [], meta, 1);
+      return;
     }
+
+    batcher.push(batchKey, { parsed, meta });
   });
 
   await client.connect();
   console.log("DingTalk Bot started (Stream C2C & Group -> agent bridge).");
 
   return {
-    stop: () => client.disconnect(),
+    stop: () => {
+      batcher.stop();
+      client.disconnect();
+    },
     sendProactive,
   };
 }
