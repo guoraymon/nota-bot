@@ -116,6 +116,12 @@ const CLAUDE_TOOL_BOUNDARY_PROMPT = [
   "如果工具拒绝访问，或任务超出只读查阅范围（如修改代码、运行脚本/测试、查线上数据或需要多步执行的复杂任务），请直接友好说明当前仅支持只读查阅、无法完成该任务，不要绕道尝试。",
 ].join("\n");
 
+const CHAT_CONVENTIONS_PROMPT = [
+  "## 对话交互约定",
+  "无论是私聊还是群聊，默认直接切入回答或自然用「你」衔接，不要在回复开头刻意加称呼。",
+  "群聊回复时平台会自动 `@` 提问者；消息中的 `[群成员 xxx]` 前缀仅用于区分发言人上下文，不要在回复中把名字念出来，也不要擅自加「×哥」「×姐」「×总」等称呼（仅在需要同时区分多个人的观点或任务时，才在句中自然提及）。",
+].join("\n");
+
 const HYBRID_MAIN_PROMPT = [
   "## 代码助手委派说明",
   "日常闲聊和常识问题直接按角色口吻回复，不要调用工具。",
@@ -355,7 +361,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt: joinPrompts(HYBRID_MAIN_PROMPT, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
+    workspacePrompt: joinPrompts(CHAT_CONVENTIONS_PROMPT, HYBRID_MAIN_PROMPT, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
   });
 
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
@@ -408,7 +414,10 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
     maxTurns: config.claude?.maxTurns,
     safety,
-    workspacePrompt: allowedPaths.length > 0 ? CLAUDE_TOOL_BOUNDARY_PROMPT : undefined,
+    workspacePrompt: joinPrompts(
+      CHAT_CONVENTIONS_PROMPT,
+      allowedPaths.length > 0 ? CLAUDE_TOOL_BOUNDARY_PROMPT : undefined
+    ),
   });
   agent = claudeMain;
   codeReviewClaude = claudeMain;
@@ -462,7 +471,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt: joinPrompts(workspacePrompt, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
+    workspacePrompt: joinPrompts(CHAT_CONVENTIONS_PROMPT, workspacePrompt, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
   });
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
   agent = {
