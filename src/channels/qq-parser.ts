@@ -1,0 +1,381 @@
+import { randomUUID } from "node:crypto";
+import { mkdirSync } from "node:fs";
+import { extname, join } from "node:path";
+import type {
+  QQBotInboundMessage,
+  RefEntry,
+  ResolvedQuote,
+} from "@tencent-connect/qqbot-nodejs";
+import { MEDIA_DIR } from "../dingtalk-api";
+
+export const QQ_PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
+export const QQ_ALL_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop", "/id"]);
+export const DEFAULT_QQ_IMAGE_ONLY_PROMPT = "请查看这张图片并回复我。";
+export const DEFAULT_QQ_BARE_MENTION_PROMPT = "（仅 @ 了你，没有附带文字内容）";
+export const MAX_QQ_IMAGES_PER_BATCH = 6;
+export const MAX_QQ_IMAGE_BYTES = 15 * 1024 * 1024;
+export const QQ_IMAGE_FETCH_TIMEOUT_MS = 15_000;
+
+const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"]);
+
+export interface QQAttachmentLike {
+  content_type?: string;
+  contentType?: string;
+  url?: string;
+  filename?: string;
+  asr_refer_text?: string;
+  asrText?: string;
+}
+
+export interface ExtractedQQInput {
+  /** Current message text (plus voice ASR / video / file placeholders; excludes image placeholders). */
+  text: string;
+  /** Formatted quote block when replying to a prior message (omitted for commands). */
+  quoteBlock?: string;
+  /** Clean command text, or quoteBlock + text. */
+  combinedText: string;
+  /** Deduplicated image URLs from quoted message and current message (empty for commands). */
+  imageUrls: string[];
+  /** Whether the current message carries any attachment. */
+  hasMedia: boolean;
+  /** True when the current message has no human text and no voice ASR text. */
+  isMediaOnly: boolean;
+  /** True when replying to a message indexed as sent by this bot. */
+  isReplyToBot: boolean;
+  /** True when replying to a message not sent by this bot. */
+  isReplyToOther: boolean;
+  /** True when mentions explicitly include another user/bot (excluding self and @all). */
+  hasMentionOthers: boolean;
+  /** True when mentions include @all. */
+  hasMentionEveryone: boolean;
+  /** Compact summary suitable for group history buffering (never downloads images). */
+  historySummary: string;
+}
+
+export interface QQBatchItem<TMeta = unknown> {
+  parsed: ExtractedQQInput;
+  meta: TMeta;
+}
+
+export function normalizeQQAttachmentUrl(rawUrl?: string): string | undefined {
+  if (!rawUrl) return undefined;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return undefined;
+  if (trimmed.startsWith("//")) {
+    return `https:${trimmed}`;
+  }
+  if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    return trimmed;
+  }
+  return undefined;
+}
+
+function getFileExtension(nameOrUrl?: string): string {
+  if (!nameOrUrl) return "";
+  try {
+    const pathname =
+      nameOrUrl.startsWith("http://") || nameOrUrl.startsWith("https://")
+        ? new URL(nameOrUrl).pathname
+        : nameOrUrl;
+    return extname(pathname).toLowerCase();
+  } catch {
+    return extname(nameOrUrl).toLowerCase();
+  }
+}
+
+export function isQQImageAttachment(att: QQAttachmentLike): boolean {
+  const ct = (att.content_type ?? att.contentType ?? "").toLowerCase();
+  if (ct.startsWith("image/")) return true;
+  if (IMAGE_EXTS.has(getFileExtension(att.filename))) return true;
+  if (IMAGE_EXTS.has(getFileExtension(att.url))) return true;
+  return false;
+}
+
+function isAudioAttachment(att: QQAttachmentLike): boolean {
+  const ct = (att.content_type ?? att.contentType ?? "").toLowerCase();
+  return ct.startsWith("audio/") || ct === "voice";
+}
+
+function isVideoAttachment(att: QQAttachmentLike): boolean {
+  const ct = (att.content_type ?? att.contentType ?? "").toLowerCase();
+  return ct.startsWith("video/");
+}
+
+function appendUniqueUrl(target: string[], rawUrl?: string): void {
+  const normalized = normalizeQQAttachmentUrl(rawUrl);
+  if (normalized && !target.includes(normalized)) {
+    target.push(normalized);
+  }
+}
+
+function summarizeAttachments(
+  attachments: readonly QQAttachmentLike[] | undefined,
+  options: { collectImages: boolean; includeImagePlaceholder: boolean }
+): {
+  placeholders: string[];
+  imageUrls: string[];
+  hasVoiceText: boolean;
+} {
+  const placeholders: string[] = [];
+  const imageUrls: string[] = [];
+  let hasVoiceText = false;
+
+  if (!attachments || attachments.length === 0) {
+    return { placeholders, imageUrls, hasVoiceText };
+  }
+
+  for (const att of attachments) {
+    if (isQQImageAttachment(att)) {
+      if (options.collectImages) {
+        appendUniqueUrl(imageUrls, att.url);
+      }
+      if (options.includeImagePlaceholder) {
+        placeholders.push("[图片]");
+      }
+    } else if (isAudioAttachment(att)) {
+      const asr = (att.asr_refer_text ?? att.asrText ?? "").trim();
+      if (asr) {
+        placeholders.push(`[语音转文字: ${asr}]`);
+        hasVoiceText = true;
+      } else {
+        placeholders.push("[语音]");
+      }
+    } else if (isVideoAttachment(att)) {
+      placeholders.push("[视频]");
+    } else {
+      placeholders.push(att.filename ? `[文件: ${att.filename}]` : "[文件]");
+    }
+  }
+
+  return { placeholders, imageUrls, hasVoiceText };
+}
+
+function buildQuoteInfo(
+  quote: ResolvedQuote | undefined,
+  refEntry: RefEntry | undefined
+): { quoteBlock?: string; quoteImageUrls: string[]; replyLabel?: string } {
+  if (!quote && !refEntry) {
+    return { quoteImageUrls: [] };
+  }
+
+  const effectiveEntry = quote?.entry ?? refEntry;
+  const senderLabel = effectiveEntry?.isBot
+    ? "你"
+    : effectiveEntry?.senderName?.trim() ||
+      (effectiveEntry?.senderId ? effectiveEntry.senderId.slice(0, 8) : undefined);
+  const label = senderLabel ? `引用 ${senderLabel} 的消息` : "引用消息";
+  const replyLabel = senderLabel ? `[回复 ${senderLabel}]` : "[回复消息]";
+
+  const quoteImageUrls: string[] = [];
+  const bodyLines: string[] = [];
+
+  const rawText = (quote?.rawContent ?? quote?.entry?.content ?? refEntry?.content ?? "").trim();
+  if (rawText) {
+    bodyLines.push(...rawText.split(/\r?\n/));
+  }
+
+  if (quote?.attachments && quote.attachments.length > 0) {
+    const attSummary = summarizeAttachments(quote.attachments, {
+      collectImages: true,
+      includeImagePlaceholder: true,
+    });
+    for (const url of attSummary.imageUrls) {
+      appendUniqueUrl(quoteImageUrls, url);
+    }
+    if (bodyLines.length === 0 || attSummary.placeholders.some((p) => p !== "[图片]")) {
+      bodyLines.push(...attSummary.placeholders);
+    } else if (attSummary.placeholders.length > 0) {
+      bodyLines.push(...attSummary.placeholders);
+    }
+  }
+
+  if (bodyLines.length === 0) {
+    const fallbackText = quote?.text?.trim();
+    if (fallbackText && fallbackText !== "[empty message]") {
+      bodyLines.push(...fallbackText.split(/\r?\n/));
+    }
+  }
+
+  if (bodyLines.length === 0 && quoteImageUrls.length === 0) {
+    return { quoteImageUrls: [] };
+  }
+
+  const quotedBody = (bodyLines.length > 0 ? bodyLines : ["[图片]"])
+    .map((line) => `> ${line}`)
+    .join("\n");
+  return {
+    quoteBlock: `[${label}]\n${quotedBody}`,
+    quoteImageUrls,
+    replyLabel,
+  };
+}
+
+export function extractQQInput(params: {
+  msg: Pick<
+    QQBotInboundMessage,
+    "content" | "attachments" | "refMsgIdx" | "mentions" | "rawEventType"
+  >;
+  quote?: ResolvedQuote;
+  refEntry?: RefEntry;
+}): ExtractedQQInput {
+  const { msg, quote, refEntry } = params;
+  const rawText = (msg.content ?? "").trim();
+  const isCommand = QQ_ALL_COMMANDS.has(rawText);
+
+  const currentAtts = summarizeAttachments(msg.attachments, {
+    collectImages: !isCommand,
+    includeImagePlaceholder: false,
+  });
+  const historyAtts = summarizeAttachments(msg.attachments, {
+    collectImages: false,
+    includeImagePlaceholder: true,
+  });
+
+  const hasQuoteRef = Boolean(msg.refMsgIdx || quote?.refKey);
+  const isReplyToBot = Boolean(quote?.entry?.isBot || refEntry?.isBot);
+  const isReplyToOther = hasQuoteRef && !isReplyToBot;
+
+  const hasMentionOthers =
+    Array.isArray(msg.mentions) &&
+    msg.mentions.some((m) => m && m.is_you !== true && m.scope !== "all");
+  const hasMentionEveryone =
+    Array.isArray(msg.mentions) && msg.mentions.some((m) => m?.scope === "all");
+
+  const hasMedia = Boolean(msg.attachments && msg.attachments.length > 0);
+  const isMediaOnly = !rawText && !currentAtts.hasVoiceText;
+
+  const textParts: string[] = [];
+  if (rawText) textParts.push(rawText);
+  textParts.push(...currentAtts.placeholders);
+  const text = textParts.join("\n").trim();
+
+  const historyParts: string[] = [];
+  const quoteInfo = buildQuoteInfo(quote, refEntry);
+  if (quoteInfo.replyLabel) {
+    historyParts.push(quoteInfo.replyLabel);
+  }
+  if (rawText) historyParts.push(rawText);
+  historyParts.push(...historyAtts.placeholders);
+  const historySummary = historyParts.join(" ").trim();
+
+  if (isCommand) {
+    return {
+      text: rawText,
+      combinedText: rawText,
+      imageUrls: [],
+      hasMedia: false,
+      isMediaOnly: false,
+      isReplyToBot,
+      isReplyToOther,
+      hasMentionOthers,
+      hasMentionEveryone,
+      historySummary: rawText,
+    };
+  }
+
+  const imageUrls: string[] = [];
+  for (const url of quoteInfo.quoteImageUrls) {
+    appendUniqueUrl(imageUrls, url);
+  }
+  for (const url of currentAtts.imageUrls) {
+    appendUniqueUrl(imageUrls, url);
+  }
+
+  const combinedText = quoteInfo.quoteBlock
+    ? text
+      ? `${quoteInfo.quoteBlock}\n\n${text}`
+      : quoteInfo.quoteBlock
+    : text;
+
+  return {
+    text,
+    quoteBlock: quoteInfo.quoteBlock,
+    combinedText,
+    imageUrls,
+    hasMedia,
+    isMediaOnly,
+    isReplyToBot,
+    isReplyToOther,
+    hasMentionOthers,
+    hasMentionEveryone,
+    historySummary,
+  };
+}
+
+export function resolveQQRawContent(parsed: {
+  combinedText: string;
+  imageUrls: readonly string[];
+}): string {
+  if (parsed.combinedText.trim()) return parsed.combinedText.trim();
+  return parsed.imageUrls.length > 0
+    ? DEFAULT_QQ_IMAGE_ONLY_PROMPT
+    : DEFAULT_QQ_BARE_MENTION_PROMPT;
+}
+
+export function mergeQQBatch<TMeta>(
+  items: readonly QQBatchItem<TMeta>[]
+): { rawContent: string; imageUrls: string[]; latest: TMeta } {
+  if (items.length === 0) {
+    throw new Error("Cannot merge an empty QQ batch");
+  }
+  const texts: string[] = [];
+  const imageUrls: string[] = [];
+  for (const item of items) {
+    const trimmed = item.parsed.combinedText.trim();
+    if (trimmed) {
+      texts.push(trimmed);
+    }
+    for (const url of item.parsed.imageUrls) {
+      if (!imageUrls.includes(url)) {
+        imageUrls.push(url);
+        if (imageUrls.length >= MAX_QQ_IMAGES_PER_BATCH) {
+          break;
+        }
+      }
+    }
+  }
+  const combinedText = texts.join("\n");
+  return {
+    rawContent: resolveQQRawContent({ combinedText, imageUrls }),
+    imageUrls: imageUrls.slice(0, MAX_QQ_IMAGES_PER_BATCH),
+    latest: items[items.length - 1]!.meta,
+  };
+}
+
+function extFromContentTypeOrUrl(contentType: string | null, url: string): string {
+  const ct = (contentType ?? "").toLowerCase();
+  if (ct.includes("jpeg") || ct.includes("jpg")) return ".jpg";
+  if (ct.includes("webp")) return ".webp";
+  if (ct.includes("gif")) return ".gif";
+  if (ct.includes("bmp")) return ".bmp";
+  if (ct.includes("png")) return ".png";
+  const urlExt = getFileExtension(url);
+  if (IMAGE_EXTS.has(urlExt)) return urlExt;
+  return ".png";
+}
+
+export async function downloadQQImage(rawUrl: string): Promise<string> {
+  const url = normalizeQQAttachmentUrl(rawUrl);
+  if (!url) {
+    throw new Error(`Invalid QQ image URL: ${rawUrl}`);
+  }
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(QQ_IMAGE_FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`QQ image download failed (${res.status}): ${url}`);
+  }
+  const contentLength = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_QQ_IMAGE_BYTES) {
+    throw new Error(`QQ image exceeds size limit (${contentLength} bytes > ${MAX_QQ_IMAGE_BYTES})`);
+  }
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength > MAX_QQ_IMAGE_BYTES) {
+    throw new Error(`QQ image exceeds size limit (${buf.byteLength} bytes > ${MAX_QQ_IMAGE_BYTES})`);
+  }
+  const ext = extFromContentTypeOrUrl(res.headers.get("content-type"), url);
+  mkdirSync(MEDIA_DIR, { recursive: true });
+  const filePath = join(MEDIA_DIR, `${randomUUID()}${ext}`);
+  await Bun.write(filePath, buf);
+  return filePath;
+}

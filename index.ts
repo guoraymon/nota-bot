@@ -332,6 +332,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
       label,
       agent,
       systemPromptFile,
+      stickers,
       ownerIds: config.owners?.qq,
     });
     deliveryRegistry.register("qq", label, {

@@ -1,23 +1,39 @@
+import { rmSync } from "node:fs";
 import {
   FileKVStore,
   GatewayErrorCode,
+  MemoryRefIndexStore,
   QQBot,
   contentSanitizer,
   kvSessionPersistence,
   mentionGate,
   messageFilter,
+  quoteRef,
   type QQBotInboundMessage,
+  type RefEntry,
   type ReplyTarget,
+  type ResolvedQuote,
 } from "@tencent-connect/qqbot-nodejs";
 import { ReplyLimiter } from "@tencent-connect/qqbot-nodejs/protocol";
 import type { AgentBridge } from "../agent-bridge";
 import type { ChannelConfig } from "../config";
 import { splitMarkdownChunks } from "../delivery";
+import { cleanupStaleMedia } from "../dingtalk-api";
 import { MessageBatcher } from "../message-batcher";
 import type { DeliveryTarget } from "../scheduler/types";
+import type { StickerLibrary } from "../stickers";
 import { createQQLogger } from "./qq-logger";
+import {
+  QQ_PASSTHROUGH_COMMANDS,
+  downloadQQImage,
+  extractQQInput,
+  mergeQQBatch,
+  resolveQQRawContent,
+  type QQBatchItem,
+} from "./qq-parser";
 
-export const QQ_PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
+export { QQ_PASSTHROUGH_COMMANDS };
+
 const DEFAULT_MAX_CHUNK_CHARS = 4500;
 const DEFAULT_CHUNK_DELAY_MS = 350;
 
@@ -26,6 +42,7 @@ export interface QQChannelOptions {
   label: string;
   agent: AgentBridge;
   systemPromptFile?: string;
+  stickers?: StickerLibrary;
   ownerIds?: readonly string[];
   debounceMs?: number;
   sessionDir?: string;
@@ -57,6 +74,36 @@ export interface DeliverQQTextParams {
   maxChunkChars?: number;
   chunkDelayMs?: number;
   onChunkResult?: (info: DeliverQQChunkResult) => void;
+}
+
+export interface DeliverQQImageResult {
+  msgId?: string;
+  fallbackProactive: boolean;
+  ok: boolean;
+  error?: string;
+  durationMs: number;
+}
+
+export interface DeliverQQImageParams {
+  filePath: string;
+  replyTarget: ReplyTarget;
+  sendImage: (target: ReplyTarget, filePath: string) => Promise<unknown>;
+  replyLimiter?: ReplyLimiter;
+  onImageResult?: (info: DeliverQQImageResult) => void;
+}
+
+export interface DeliverQQReplyParams {
+  rawReply: string;
+  stickers?: StickerLibrary;
+  replyTarget: ReplyTarget;
+  sendText: (target: ReplyTarget, chunk: string) => Promise<unknown>;
+  sendImage: (target: ReplyTarget, filePath: string) => Promise<unknown>;
+  replyLimiter?: ReplyLimiter;
+  maxChunkChars?: number;
+  chunkDelayMs?: number;
+  stickerDelayMs?: number;
+  onChunkResult?: (info: DeliverQQChunkResult) => void;
+  onImageResult?: (info: DeliverQQImageResult & { stickerName?: string }) => void;
 }
 
 export function sanitizeQQSessionSegment(raw: string): string {
@@ -222,8 +269,135 @@ export async function deliverQQText(params: DeliverQQTextParams): Promise<void> 
   }
 }
 
-interface PendingQQItem {
-  content: string;
+export async function deliverQQImage(params: DeliverQQImageParams): Promise<void> {
+  const startedAt = Date.now();
+  const msgId = params.replyTarget.msgId;
+  const proactiveTarget: ReplyTarget = {
+    scope: params.replyTarget.scope,
+    targetId: params.replyTarget.targetId,
+  };
+
+  if (!msgId) {
+    try {
+      await params.sendImage(proactiveTarget, params.filePath);
+      params.onImageResult?.({
+        fallbackProactive: false,
+        ok: true,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (err) {
+      params.onImageResult?.({
+        fallbackProactive: false,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        durationMs: Date.now() - startedAt,
+      });
+      throw err;
+    }
+    return;
+  }
+
+  const limitCheck = params.replyLimiter?.checkLimit(msgId);
+  if (limitCheck && !limitCheck.allowed) {
+    try {
+      await params.sendImage(proactiveTarget, params.filePath);
+      params.onImageResult?.({
+        msgId,
+        fallbackProactive: true,
+        ok: true,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (err) {
+      params.onImageResult?.({
+        msgId,
+        fallbackProactive: true,
+        ok: false,
+        error: err instanceof Error ? err.message : String(err),
+        durationMs: Date.now() - startedAt,
+      });
+      throw err;
+    }
+    return;
+  }
+
+  try {
+    await params.sendImage(params.replyTarget, params.filePath);
+    params.replyLimiter?.record(msgId);
+    params.onImageResult?.({
+      msgId,
+      fallbackProactive: false,
+      ok: true,
+      durationMs: Date.now() - startedAt,
+    });
+  } catch (passiveErr) {
+    console.warn(
+      `[QQ] passive image send failed for ${params.replyTarget.scope}:${params.replyTarget.targetId} (msgId=${msgId}), falling back to proactive send:`,
+      passiveErr
+    );
+    try {
+      await params.sendImage(proactiveTarget, params.filePath);
+      params.onImageResult?.({
+        msgId,
+        fallbackProactive: true,
+        ok: true,
+        durationMs: Date.now() - startedAt,
+      });
+    } catch (proactiveErr) {
+      params.onImageResult?.({
+        msgId,
+        fallbackProactive: true,
+        ok: false,
+        error: proactiveErr instanceof Error ? proactiveErr.message : String(proactiveErr),
+        durationMs: Date.now() - startedAt,
+      });
+      throw proactiveErr;
+    }
+  }
+}
+
+export async function deliverQQReply(params: DeliverQQReplyParams): Promise<void> {
+  const extracted = params.stickers
+    ? params.stickers.extract(params.rawReply)
+    : { text: params.rawReply };
+
+  if (extracted.text) {
+    await deliverQQText({
+      content: extracted.text,
+      replyTarget: params.replyTarget,
+      sendText: params.sendText,
+      replyLimiter: params.replyLimiter,
+      maxChunkChars: params.maxChunkChars,
+      chunkDelayMs: params.chunkDelayMs,
+      onChunkResult: params.onChunkResult,
+    });
+  }
+
+  if (extracted.stickerPath) {
+    if (extracted.text) {
+      const delayMs = params.stickerDelayMs ?? 450 + Math.floor(Math.random() * 350);
+      if (delayMs > 0) {
+        await Bun.sleep(delayMs);
+      }
+    }
+    try {
+      await deliverQQImage({
+        filePath: extracted.stickerPath,
+        replyTarget: params.replyTarget,
+        sendImage: params.sendImage,
+        replyLimiter: params.replyLimiter,
+        onImageResult: (info) =>
+          params.onImageResult?.({ ...info, stickerName: extracted.stickerName }),
+      });
+    } catch (imgErr) {
+      console.error(
+        `[QQ] failed to send sticker (${extracted.stickerName ?? extracted.stickerPath}):`,
+        imgErr
+      );
+    }
+  }
+}
+
+interface PendingQQMeta {
   authorId: string;
   senderName: string;
   isGroup: boolean;
@@ -232,10 +406,16 @@ interface PendingQQItem {
 }
 
 export async function startQQChannel(options: QQChannelOptions): Promise<QQChannelHandle> {
-  const { channel, label, agent, systemPromptFile } = options;
+  const { channel, label, agent, systemPromptFile, stickers } = options;
+  const cleanedMedia = cleanupStaleMedia();
+  if (cleanedMedia > 0) {
+    console.log(`[${label}] cleaned ${cleanedMedia} stale temp media file(s).`);
+  }
+
   const ownerSet = new Set((options.ownerIds ?? []).map((id) => id.trim()).filter(Boolean));
   const logger = createQQLogger();
   const replyLimiter = new ReplyLimiter();
+  const refStore = new MemoryRefIndexStore(1000);
   const sessionStore = new FileKVStore({
     dir: options.sessionDir ?? ".qq",
     fileName: `session-${sanitizeQQSessionSegment(label)}.json`,
@@ -250,10 +430,25 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     sessionPersistence: kvSessionPersistence({ store: sessionStore, accountId: label }),
   });
 
+  // Index bot outbound ref_idx so user replies to bot messages trigger implicit mention.
+  bot.messageApi.onMessageSent((refIdx, meta) => {
+    refStore.set(refIdx, {
+      messageId: refIdx,
+      senderId: bot.appId,
+      senderName: "bot",
+      content: (meta.text ?? "").slice(0, 200),
+      timestamp: new Date().toISOString(),
+      isBot: true,
+    });
+  });
+
   // 1. Echo filter & deduplication
   bot.use(messageFilter({ skipSelfEcho: true }));
 
-  // 2. Inbound observation logger (before gating so GROUP_MESSAGE_CREATE payloads are visible)
+  // 2. Quote recording & resolution
+  bot.use(quoteRef({ store: refStore }));
+
+  // 3. Inbound observation logger (before gating so GROUP_MESSAGE_CREATE payloads are visible)
   bot.use(async (ctx, next) => {
     const msg = ctx.message;
     logger.log({
@@ -273,10 +468,16 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     await next();
   });
 
-  // 3. Mention gate (must run before contentSanitizer strips <@!appId>)
+  // 4. Mention gate (must run before contentSanitizer strips <@!appId>)
   bot.use(
     mentionGate({
       requireMentionInGroup: true,
+      isImplicitMention: (ctx) => {
+        const quote = ctx.state.quote as ResolvedQuote | undefined;
+        const entry: RefEntry | undefined =
+          quote?.entry ?? (ctx.message.refMsgIdx ? refStore.get(ctx.message.refMsgIdx) : undefined);
+        return Boolean(entry?.isBot);
+      },
       onSkip: (ctx, decision) => {
         logger.log({
           type: "inbound_ignored",
@@ -290,7 +491,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     })
   );
 
-  // 4. Content sanitization
+  // 5. Content sanitization
   bot.use(contentSanitizer({ stripBotMention: true, parseFaceTags: true }));
 
   // Gateway lifecycle logging
@@ -323,7 +524,49 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     });
   });
 
-  const sendReplyText = (sessionId: string, replyTarget: ReplyTarget, content: string) =>
+  const sendReply = (sessionId: string, replyTarget: ReplyTarget, rawReply: string) =>
+    deliverQQReply({
+      rawReply,
+      stickers,
+      replyTarget,
+      replyLimiter,
+      sendText: (target, chunk) => bot.sendText(target, chunk),
+      sendImage: (target, filePath) => bot.sendImage(target, { localPath: filePath }),
+      onChunkResult: (info) => {
+        logger.log({
+          type: "outbound_reply",
+          label,
+          sessionId,
+          scope: replyTarget.scope,
+          targetId: replyTarget.targetId,
+          msgId: info.msgId,
+          fallbackProactive: info.fallbackProactive,
+          chunkIndex: info.chunkIndex,
+          chunkCount: info.chunkCount,
+          ok: info.ok,
+          error: info.error,
+          durationMs: info.durationMs,
+        });
+      },
+      onImageResult: (info) => {
+        logger.log({
+          type: "outbound_image",
+          label,
+          sessionId,
+          scope: replyTarget.scope,
+          targetId: replyTarget.targetId,
+          msgId: info.msgId,
+          fallbackProactive: info.fallbackProactive,
+          stickerName: info.stickerName,
+          filePath: "",
+          ok: info.ok,
+          error: info.error,
+          durationMs: info.durationMs,
+        });
+      },
+    });
+
+  const sendReplyTextOnly = (sessionId: string, replyTarget: ReplyTarget, content: string) =>
     deliverQQText({
       content,
       replyTarget,
@@ -347,91 +590,93 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       },
     });
 
-  const dispatch = async (
-    item: PendingQQItem,
+  const dispatchBatch = async (
+    rawContent: string,
+    imageUrls: string[],
+    meta: PendingQQMeta,
     batchCount = 1
   ) => {
-    const prompt = formatQQPrompt(item.content, item.isGroup, item.senderName);
-    const scopeLabel = item.isGroup
-      ? `[${label} Group ${sanitizeQQSessionSegment(item.replyTarget.targetId)}]`
+    const prompt = formatQQPrompt(rawContent, meta.isGroup, meta.senderName);
+    const scopeLabel = meta.isGroup
+      ? `[${label} Group ${sanitizeQQSessionSegment(meta.replyTarget.targetId)}]`
       : `[${label} C2C]`;
     console.log(
-      `${scopeLabel} ${item.senderName}: ${item.content}${batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""}`
+      `${scopeLabel} ${meta.senderName}: ${rawContent}${
+        imageUrls.length > 0 ? ` [${imageUrls.length} image(s)]` : ""
+      }${batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""}`
     );
 
     const deliveryTarget: Extract<DeliveryTarget, { channel: "qq" }> = {
       channel: "qq",
       channelKey: label,
-      isGroup: item.isGroup,
-      targetId: item.replyTarget.targetId,
+      isGroup: meta.isGroup,
+      targetId: meta.replyTarget.targetId,
       systemPromptFile,
     };
 
+    const downloadedImages: string[] = [];
     try {
-      const reply = await agent.ask(item.sessionId, prompt, {
+      for (const url of imageUrls) {
+        downloadedImages.push(await downloadQQImage(url));
+      }
+      const reply = await agent.ask(meta.sessionId, prompt, {
         systemPromptFile,
+        images: downloadedImages.length > 0 ? downloadedImages : undefined,
         onProgress: async (text) => {
-          await sendReplyText(item.sessionId, item.replyTarget, text);
+          await sendReply(meta.sessionId, meta.replyTarget, text);
         },
         actor: {
           channel: "qq",
-          isGroup: item.isGroup,
-          userId: item.authorId,
-          isOwner: ownerSet.has(item.authorId),
+          isGroup: meta.isGroup,
+          userId: meta.authorId,
+          isOwner: ownerSet.has(meta.authorId),
           deliveryTarget,
         },
       });
-      await sendReplyText(item.sessionId, item.replyTarget, reply);
+      await sendReply(meta.sessionId, meta.replyTarget, reply);
     } catch (err) {
-      console.error(`${scopeLabel} agent bridge error for ${item.authorId}:`, err);
+      console.error(`${scopeLabel} agent bridge error for ${meta.authorId}:`, err);
       try {
-        await sendReplyText(
-          item.sessionId,
-          item.replyTarget,
+        await sendReplyTextOnly(
+          meta.sessionId,
+          meta.replyTarget,
           "抱歉，处理消息时出错了，请稍后再试。"
         );
       } catch (replyErr) {
         console.error(`${scopeLabel} failed to send error reply:`, replyErr);
       }
+    } finally {
+      for (const imgPath of downloadedImages) {
+        try {
+          rmSync(imgPath, { force: true });
+        } catch {
+          // ignore cleanup errors
+        }
+      }
     }
   };
 
-  const batcher = new MessageBatcher<PendingQQItem>({
+  const batcher = new MessageBatcher<QQBatchItem<PendingQQMeta>>({
     debounceMs: options.debounceMs ?? 1500,
     onFlush: async (_key, items) => {
-      const latest = items[items.length - 1]!;
-      const mergedContent = items.map((i) => i.content).join("\n");
-      await dispatch(
-        {
-          ...latest,
-          content: mergedContent,
-        },
-        items.length
-      );
+      const merged = mergeQQBatch(items);
+      await dispatchBatch(merged.rawContent, merged.imageUrls, merged.latest, items.length);
     },
     onError: (key, err) => {
       console.error(`[${label}] batch flush error for ${key}:`, err);
     },
   });
 
-  bot.on("message", async (_ctx, msg: QQBotInboundMessage) => {
+  bot.on("message", async (ctx, msg: QQBotInboundMessage) => {
     const scope = msg.replyTarget.scope;
     if (scope !== "c2c" && scope !== "group") {
       return;
     }
 
-    const content = msg.content.trim();
-    if (!content) {
-      logger.log({
-        type: "inbound_ignored",
-        label,
-        rawEventType: msg.rawEventType,
-        messageId: msg.messageId,
-        reason: "empty_content",
-        scope,
-      });
-      return;
-    }
+    const quote = ctx.state.quote as ResolvedQuote | undefined;
+    const refEntry =
+      quote?.entry ?? (msg.refMsgIdx ? refStore.get(msg.refMsgIdx) : undefined);
+    const parsed = extractQQInput({ msg, quote, refEntry });
 
     const isGroup = scope === "group";
     const sessionId = buildQQSessionId(scope, msg.replyTarget.targetId);
@@ -442,7 +687,8 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       msgId: msg.replyTarget.msgId,
     };
 
-    if (content === "/id") {
+    const rawContent = resolveQQRawContent(parsed);
+    if (rawContent === "/id") {
       console.log(`[${label} ${isGroup ? "Group" : "C2C"}] ${senderName}: /id`);
       const text = formatQQIdReply({
         channelKey: label,
@@ -452,15 +698,14 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         sessionId,
       });
       try {
-        await sendReplyText(sessionId, replyTarget, text);
+        await sendReplyTextOnly(sessionId, replyTarget, text);
       } catch (err) {
         console.error(`[${label}] failed to reply /id:`, err);
       }
       return;
     }
 
-    const item: PendingQQItem = {
-      content,
+    const meta: PendingQQMeta = {
       authorId: msg.author.id,
       senderName,
       isGroup,
@@ -469,13 +714,15 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     };
 
     const batchKey = `${sessionId}::${msg.author.id}`;
-    if (QQ_PASSTHROUGH_COMMANDS.has(content)) {
+    if (QQ_PASSTHROUGH_COMMANDS.has(rawContent)) {
       batcher.cancel(batchKey);
-      await dispatch(item, 1);
+      await dispatchBatch(rawContent, [], meta, 1);
       return;
     }
 
-    batcher.push(batchKey, item);
+    // Defer pure images or bare @-mentions briefly so follow-up text merges in one turn.
+    const shouldDefer = !parsed.text.trim();
+    batcher.push(batchKey, { parsed, meta }, { defer: shouldDefer });
   });
 
   // Non-blocking startup: wait for first ready/resumed event while bot.start() runs in background.
@@ -548,10 +795,12 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     },
     sendProactive: async (target, content) => {
       const scope = target.isGroup ? "group" : "c2c";
-      await deliverQQText({
-        content,
+      await deliverQQReply({
+        rawReply: content,
+        stickers,
         replyTarget: { scope, targetId: target.targetId },
         sendText: (t, chunk) => bot.sendText(t, chunk),
+        sendImage: (t, filePath) => bot.sendImage(t, { localPath: filePath }),
         onChunkResult: (info) => {
           logger.log({
             type: "outbound_proactive",
@@ -560,6 +809,19 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
             targetId: target.targetId,
             chunkIndex: info.chunkIndex,
             chunkCount: info.chunkCount,
+            ok: info.ok,
+            error: info.error,
+            durationMs: info.durationMs,
+          });
+        },
+        onImageResult: (info) => {
+          logger.log({
+            type: "outbound_image",
+            label,
+            scope,
+            targetId: target.targetId,
+            stickerName: info.stickerName,
+            filePath: "",
             ok: info.ok,
             error: info.error,
             durationMs: info.durationMs,

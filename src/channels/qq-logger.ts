@@ -39,6 +39,20 @@ export type QQLogEvent =
       durationMs: number;
     }
   | {
+      type: "outbound_image";
+      label: string;
+      sessionId?: string;
+      scope: "c2c" | "group";
+      targetId: string;
+      msgId?: string;
+      fallbackProactive?: boolean;
+      stickerName?: string;
+      filePath: string;
+      ok: boolean;
+      error?: string;
+      durationMs: number;
+    }
+  | {
       type: "outbound_proactive";
       label: string;
       scope: "c2c" | "group";

@@ -2,10 +2,12 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ReplyTarget } from "@tencent-connect/qqbot-nodejs";
+import type { ReplyTarget, ResolvedQuote } from "@tencent-connect/qqbot-nodejs";
 import { ReplyLimiter } from "@tencent-connect/qqbot-nodejs/protocol";
+import type { StickerLibrary } from "../stickers";
 import {
   buildQQSessionId,
+  deliverQQReply,
   deliverQQText,
   formatQQIdReply,
   formatQQPrompt,
@@ -13,6 +15,14 @@ import {
   sanitizeQQSessionSegment,
 } from "./qq";
 import { createQQLogger } from "./qq-logger";
+import {
+  DEFAULT_QQ_BARE_MENTION_PROMPT,
+  DEFAULT_QQ_IMAGE_ONLY_PROMPT,
+  MAX_QQ_IMAGES_PER_BATCH,
+  extractQQInput,
+  mergeQQBatch,
+  resolveQQRawContent,
+} from "./qq-parser";
 
 describe("QQ session and prompt helpers", () => {
   test("sanitizeQQSessionSegment cleans unsafe chars and trims leading/trailing symbols", () => {
@@ -207,5 +217,193 @@ describe("createQQLogger", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+});
+
+describe("extractQQInput & batch helpers", () => {
+  test("extracts images, voice ASR, video, and file attachments", () => {
+    const parsed = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        content: "看看这个",
+        attachments: [
+          { content_type: "image/png", url: "//cdn.example.com/a.png", filename: "a.png" },
+          { content_type: "audio/silk", url: "https://cdn.example.com/v.silk", asr_refer_text: "你好世界" },
+          { content_type: "video/mp4", url: "https://cdn.example.com/v.mp4" },
+          { content_type: "application/pdf", url: "https://cdn.example.com/doc.pdf", filename: "doc.pdf" },
+        ],
+      },
+    });
+
+    expect(parsed.imageUrls).toEqual(["https://cdn.example.com/a.png"]);
+    expect(parsed.text).toContain("看看这个");
+    expect(parsed.text).toContain("[语音转文字: 你好世界]");
+    expect(parsed.text).toContain("[视频]");
+    expect(parsed.text).toContain("[文件: doc.pdf]");
+    expect(parsed.hasMedia).toBe(true);
+    expect(parsed.isMediaOnly).toBe(false);
+    expect(parsed.historySummary).toContain("[图片]");
+  });
+
+  test("resolves quoted text and quoted images and detects reply to bot vs other", () => {
+    const quoteBot: ResolvedQuote = {
+      refKey: "ref_1",
+      source: "msg_elements",
+      rawContent: "刚才的报错日志",
+      attachments: [
+        { contentType: "image/jpeg", url: "https://cdn.example.com/q.jpg", filename: "q.jpg" },
+      ],
+      entry: {
+        messageId: "ref_1",
+        senderId: "bot_id",
+        senderName: "bot",
+        content: "刚才的报错日志",
+        timestamp: "2026-12-29T00:00:00Z",
+        isBot: true,
+      },
+      text: "刚才的报错日志",
+    };
+
+    const parsedBot = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "这里怎么修",
+        refMsgIdx: "ref_1",
+      },
+      quote: quoteBot,
+    });
+    expect(parsedBot.isReplyToBot).toBe(true);
+    expect(parsedBot.isReplyToOther).toBe(false);
+    expect(parsedBot.quoteBlock).toContain("[引用 你 的消息]");
+    expect(parsedBot.quoteBlock).toContain("> 刚才的报错日志");
+    expect(parsedBot.imageUrls).toEqual(["https://cdn.example.com/q.jpg"]);
+
+    const parsedOther = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "同意",
+        refMsgIdx: "ref_2",
+        mentions: [{ is_you: false, scope: "single", nickname: "Bob" }],
+      },
+    });
+    expect(parsedOther.isReplyToBot).toBe(false);
+    expect(parsedOther.isReplyToOther).toBe(true);
+    expect(parsedOther.hasMentionOthers).toBe(true);
+    expect(parsedOther.hasMentionEveryone).toBe(false);
+  });
+
+  test("keeps commands clean and handles mention-all flag", () => {
+    const parsed = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        content: "/reset",
+        refMsgIdx: "ref_1",
+        attachments: [{ content_type: "image/png", url: "https://cdn.example.com/x.png" }],
+        mentions: [{ scope: "all" }],
+      },
+    });
+    expect(parsed.combinedText).toBe("/reset");
+    expect(parsed.imageUrls).toEqual([]);
+    expect(parsed.hasMentionEveryone).toBe(true);
+  });
+
+  test("resolveQQRawContent and mergeQQBatch handle image-only, bare-mention, and cap", () => {
+    expect(resolveQQRawContent({ combinedText: "", imageUrls: ["https://x/1.png"] })).toBe(
+      DEFAULT_QQ_IMAGE_ONLY_PROMPT
+    );
+    expect(resolveQQRawContent({ combinedText: "", imageUrls: [] })).toBe(
+      DEFAULT_QQ_BARE_MENTION_PROMPT
+    );
+
+    const manyUrls = Array.from({ length: MAX_QQ_IMAGES_PER_BATCH + 2 }, (_, i) => `https://x/${i}.png`);
+    const merged = mergeQQBatch([
+      {
+        parsed: extractQQInput({
+          msg: {
+            rawEventType: "GROUP_AT_MESSAGE_CREATE",
+            content: "",
+            attachments: manyUrls.slice(0, 4).map((url) => ({ content_type: "image/png", url })),
+          },
+        }),
+        meta: { id: 1 },
+      },
+      {
+        parsed: extractQQInput({
+          msg: {
+            rawEventType: "GROUP_AT_MESSAGE_CREATE",
+            content: "帮我看下",
+            attachments: manyUrls.slice(4).map((url) => ({ content_type: "image/png", url })),
+          },
+        }),
+        meta: { id: 2 },
+      },
+    ]);
+    expect(merged.rawContent).toBe("帮我看下");
+    expect(merged.imageUrls).toHaveLength(MAX_QQ_IMAGES_PER_BATCH);
+    expect(merged.latest).toEqual({ id: 2 });
+  });
+});
+
+describe("deliverQQReply", () => {
+  const fakeStickers = {
+    extract(reply: string) {
+      if (reply.includes("[sticker:happy]")) {
+        return {
+          text: reply.replace("[sticker:happy]", "").trim(),
+          stickerPath: "/tmp/happy.png",
+          stickerName: "happy",
+        };
+      }
+      return { text: reply.trim() };
+    },
+  } as unknown as StickerLibrary;
+
+  test("sends text then sticker and isolates sticker errors", async () => {
+    const events: string[] = [];
+    await deliverQQReply({
+      rawReply: "太棒了\n[sticker:happy]",
+      stickers: fakeStickers,
+      replyTarget: { scope: "group", targetId: "g1", msgId: "m1" },
+      chunkDelayMs: 0,
+      stickerDelayMs: 0,
+      sendText: async (_t, chunk) => {
+        events.push(`text:${chunk}`);
+      },
+      sendImage: async (_t, path) => {
+        events.push(`image:${path}`);
+        throw new Error("upload quota");
+      },
+    });
+
+    expect(events).toEqual([
+      "text:太棒了",
+      "image:/tmp/happy.png",
+      "image:/tmp/happy.png",
+    ]);
+  });
+
+  test("supports sticker-only reply with passive-to-proactive fallback", async () => {
+    const sent: Array<{ target: ReplyTarget; path: string }> = [];
+    await deliverQQReply({
+      rawReply: "[sticker:happy]",
+      stickers: fakeStickers,
+      replyTarget: { scope: "c2c", targetId: "u1", msgId: "m2" },
+      chunkDelayMs: 0,
+      stickerDelayMs: 0,
+      sendText: async () => {
+        throw new Error("should not send text");
+      },
+      sendImage: async (target, path) => {
+        sent.push({ target, path });
+        if (target.msgId) {
+          throw new Error("expired");
+        }
+      },
+    });
+
+    expect(sent).toEqual([
+      { target: { scope: "c2c", targetId: "u1", msgId: "m2" }, path: "/tmp/happy.png" },
+      { target: { scope: "c2c", targetId: "u1" }, path: "/tmp/happy.png" },
+    ]);
   });
 });
