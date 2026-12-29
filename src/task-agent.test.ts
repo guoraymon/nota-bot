@@ -446,4 +446,93 @@ describe("createTaskAgentController", () => {
     expect(records[3]?.numTurns).toBe(14);
     expect(records[3]?.costUsd).toBe(1.5);
   });
+
+  it("synthesizes background failure through mainAgent when attached", async () => {
+    const logDir = makeTempDir();
+    const stubAgent: AgentBridge = {
+      ask: () => Promise.reject(new TaskExecutionError("max_turns", "Reached max turns (30)", 0)),
+    };
+    let seenSessionId = "";
+    let seenPrompt = "";
+    const mainAgent: AgentBridge = {
+      ask: (sid, prompt) => {
+        seenSessionId = sid;
+        seenPrompt = prompt;
+        return Promise.resolve("小怜刚查到轮次上限停下了，能再给点线索吗？");
+      },
+    };
+    const registered: string[] = [];
+    const unregistered: string[] = [];
+    const fakeToolServer = {
+      registerTurn: (turnId: string) => {
+        registered.push(turnId);
+      },
+      unregisterTurn: (turnId: string) => {
+        unregistered.push(turnId);
+      },
+    } as unknown as HostToolServer;
+
+    const controller = createTaskAgentController(stubAgent, { logDir });
+    controller.attachMain(mainAgent, fakeToolServer);
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+    const messages: string[] = [];
+
+    await askTool.handler(
+      { question: "find missing banner" },
+      {
+        turnId: "t17",
+        scope: "chat",
+        sessionId: "qq-synth-fail",
+        onProgress: (text) => {
+          messages.push(text);
+        },
+      }
+    );
+
+    await waitFor(() => messages.length === 1);
+    expect(seenSessionId).toBe("qq-synth-fail");
+    expect(seenPrompt).toContain("当前已无正在运行的后台查询任务");
+    expect(seenPrompt).toContain("轮次达到上限");
+    expect(messages[0]).toBe("小怜刚查到轮次上限停下了，能再给点线索吗？");
+    expect(registered).toHaveLength(1);
+    expect(unregistered).toEqual(registered);
+  });
+
+  it("falls back to static failure reply if mainAgent synthesis throws", async () => {
+    const logDir = makeTempDir();
+    const stubAgent: AgentBridge = {
+      ask: () => Promise.reject(new TaskExecutionError("timeout", "claude CLI timed out")),
+    };
+    const mainAgent: AgentBridge = {
+      ask: () => Promise.reject(new Error("pi unavailable")),
+    };
+    const unregistered: string[] = [];
+    const fakeToolServer = {
+      registerTurn: () => undefined,
+      unregisterTurn: (turnId: string) => {
+        unregistered.push(turnId);
+      },
+    } as unknown as HostToolServer;
+
+    const controller = createTaskAgentController(stubAgent, { logDir });
+    controller.attachMain(mainAgent, fakeToolServer);
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+    const messages: string[] = [];
+
+    await askTool.handler(
+      { question: "slow lookup" },
+      {
+        turnId: "t18",
+        scope: "chat",
+        sessionId: "qq-synth-fallback",
+        onProgress: (text) => {
+          messages.push(text);
+        },
+      }
+    );
+
+    await waitFor(() => messages.length === 1);
+    expect(messages[0]).toContain("超时了");
+    expect(unregistered).toHaveLength(1);
+  });
 });

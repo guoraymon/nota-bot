@@ -166,6 +166,24 @@ function formatTaskFailureReply(kind: TaskFailureKind): string {
   }
 }
 
+function describeTaskFailureReason(kind: TaskFailureKind): string {
+  switch (kind) {
+    case "max_turns":
+      return "翻找轮次达到上限仍未定位到确切位置（可能涉及未授权的前端/其他仓库代码，或排查范围偏大）";
+    case "max_budget":
+      return "单次查询达到预算上限，尚未定位完所有细节";
+    case "timeout":
+      return "查询耗时超出时限";
+    case "cli_error":
+      return "后台代码助手执行异常";
+  }
+}
+
+function buildTaskFailureSynthesisPrompt(kind: TaskFailureKind): string {
+  const reason = describeTaskFailureReason(kind);
+  return `[系统通知：后台代码助手刚才的查询已失败并中止（原因：${reason}），当前已无正在运行的后台查询任务。请用简短自然的角色口吻告知用户这次查询未完成的原因，并建议补充更具体的线索/模块后重试；不要暴露本机盘符、完整路径或底层报错堆栈，也不要再次自动调用 ask_code_assistant]`;
+}
+
 function stageTaskImages(
   sourcePaths: readonly string[] | undefined,
   mediaDir: string,
@@ -399,8 +417,38 @@ export function createTaskAgentController(
             });
             console.error(`[TaskAgent] background task ${taskSessionId} failed (${kind}):`, err);
             if (turnCtx?.onProgress) {
+              let replyToSend = formatTaskFailureReply(kind);
+              if (mainAgentRef && toolServerRef) {
+                const synthTurnId = randomUUID();
+                toolServerRef.registerTurn(synthTurnId, {
+                  turnId: synthTurnId,
+                  scope: "chat",
+                  sessionId: chatSessionId,
+                  systemPromptFile: turnCtx.systemPromptFile,
+                  memoryContext: turnCtx.memoryContext,
+                  deliveryTarget: turnCtx.deliveryTarget,
+                  actor: turnCtx.actor,
+                });
+                try {
+                  replyToSend = await mainAgentRef.ask(
+                    chatSessionId,
+                    buildTaskFailureSynthesisPrompt(kind),
+                    {
+                      systemPromptFile: turnCtx.systemPromptFile,
+                      turnId: synthTurnId,
+                    }
+                  );
+                } catch (synthErr) {
+                  console.warn(
+                    `[TaskAgent] failed to synthesize error reply via main agent for ${taskSessionId}, using fallback:`,
+                    synthErr
+                  );
+                } finally {
+                  toolServerRef.unregisterTurn(synthTurnId);
+                }
+              }
               try {
-                await turnCtx.onProgress(formatTaskFailureReply(kind));
+                await turnCtx.onProgress(replyToSend);
               } catch (notifyErr) {
                 console.error(`[TaskAgent] failed to notify error for ${taskSessionId}:`, notifyErr);
               }
