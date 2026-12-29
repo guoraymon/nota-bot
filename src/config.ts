@@ -22,18 +22,33 @@ export interface AdminConfig {
   token?: string;
 }
 
+export interface OwnersConfig {
+  dingtalk?: string[];
+  qq?: string[];
+}
+
 export interface AppConfig {
   agent: AgentType;
   taskAgent?: AgentType;
   persona?: string;
   contextFiles?: string[];
   channels: ChannelConfig[];
+  owners?: OwnersConfig;
   pi?: Omit<PiBridgeOptions, "safety" | "mcpServer" | "workspacePrompt" | "contextFiles">;
   claude?: Omit<ClaudeBridgeOptions, "safety" | "contextFiles" | "allowedPaths" | "workspacePrompt">;
   safety?: SafetyConfig;
   allowedPaths?: string[];
   admin?: AdminConfig;
   schedules?: ConfigScheduledJobSpec[];
+}
+
+function normalizeStringList(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw
+    .filter((item): item is string => typeof item === "string")
+    .map((item) => item.trim())
+    .filter(Boolean);
+  return cleaned.length > 0 ? Array.from(new Set(cleaned)) : [];
 }
 
 export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./config.json"): Promise<AppConfig> {
@@ -79,6 +94,12 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
     persona: raw.persona,
     contextFiles: raw.contextFiles,
     channels,
+    owners: raw.owners
+      ? {
+          dingtalk: normalizeStringList(raw.owners.dingtalk),
+          qq: normalizeStringList(raw.owners.qq),
+        }
+      : undefined,
     pi: raw.pi,
     claude: raw.claude,
     safety: raw.safety,

@@ -16,6 +16,7 @@ export interface DingTalkBotOptions {
   agent: AgentBridge;
   systemPromptFile?: string;
   stickers?: StickerLibrary;
+  ownerIds?: readonly string[];
 }
 
 interface DingTalkRichTextItem {
@@ -584,6 +585,7 @@ export interface DingTalkBotHandle {
 }
 
 export async function startDingTalkBot(options: DingTalkBotOptions): Promise<DingTalkBotHandle> {
+  const ownerSet = new Set((options.ownerIds ?? []).map((id) => id.trim()).filter(Boolean));
   const logger = createDingTalkLogger();
   const client = new DWClient({
     clientId: options.clientId,
@@ -850,6 +852,10 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
           channel: "dingtalk",
           isGroup,
           userId,
+          isOwner: Boolean(
+            (data.senderStaffId && ownerSet.has(data.senderStaffId)) ||
+              (data.senderId && ownerSet.has(data.senderId))
+          ),
           deliveryTarget,
         },
       });

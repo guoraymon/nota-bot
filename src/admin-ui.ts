@@ -331,6 +331,7 @@ export function renderAdminUi(): string {
       <div class="tabs">
         <button class="tab-btn active" id="tabHistory">对话历史</button>
         <button class="tab-btn" id="tabSchedules">定时任务</button>
+        <button class="tab-btn" id="tabMemories">记忆管理</button>
       </div>
       <div class="stats" id="statsBar"></div>
     </div>
@@ -406,6 +407,53 @@ export function renderAdminUi(): string {
     </section>
   </main>
 
+  <main id="memoriesView" style="display:none">
+    <aside class="sidebar">
+      <div class="filters">
+        <input id="memSearchInput" type="search" placeholder="搜索记忆内容、标签或 ID..." />
+        <div class="filter-row">
+          <select id="memScopeSelect">
+            <option value="">全部范围</option>
+            <option value="public">全局 (public)</option>
+            <option value="conversation">会话 (conversation)</option>
+            <option value="private">私聊 (private)</option>
+          </select>
+        </div>
+        <details class="tool-box" id="memAddBox">
+          <summary>新增记忆</summary>
+          <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
+            <textarea id="memContentInput" rows="3" placeholder="输入长期记忆内容（最多 500 字）..." style="width:100%;border:1px solid var(--border);border-radius:6px;padding:7px 10px;font-size:13px;font-family:inherit"></textarea>
+            <select id="memTargetSelect">
+              <option value="bot">全局记忆 (bot)</option>
+              <option value="conversation">会话记忆 (conversation)</option>
+            </select>
+            <input id="memSessionInput" type="text" placeholder="会话 ID（如 dingtalk-group-xxx）" style="display:none" />
+            <input id="memTagsInput" type="text" placeholder="标签（逗号分隔，可选）" />
+            <button class="primary" id="memAddBtn">保存记忆</button>
+          </div>
+        </details>
+      </div>
+      <div class="session-list" id="memList">
+        <div class="empty">暂无记忆记录</div>
+      </div>
+    </aside>
+
+    <section class="detail">
+      <div class="detail-header" id="memDetailHeader" style="display:none">
+        <div>
+          <div class="detail-title" id="memDetailTitle"></div>
+          <div class="detail-sub" id="memDetailSub"></div>
+        </div>
+        <div class="actions">
+          <button class="danger" id="memDeleteBtn">遗忘/删除</button>
+        </div>
+      </div>
+      <div class="messages" id="memDetailPane">
+        <div class="empty">请从左侧选择一条记忆查看详情</div>
+      </div>
+    </section>
+  </main>
+
   <div class="modal-backdrop" id="tokenModal">
     <div class="modal">
       <h3>需要访问口令</h3>
@@ -426,7 +474,10 @@ export function renderAdminUi(): string {
     let activeTab = "history";
     let activeJobId = null;
     let cachedJobs = [];
+    let activeMemId = null;
+    let cachedMemories = [];
     let searchTimer = null;
+    let memSearchTimer = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -710,12 +761,95 @@ export function renderAdminUi(): string {
       $("jobDetailPane").innerHTML = infoHtml + runsHtml;
     }
 
+    function formatMemScope(scope) {
+      if (!scope) return "";
+      if (scope.kind === "public") return "全局";
+      if (scope.kind === "private") return "私聊:" + (scope.userId || "");
+      return "会话:" + (scope.sessionId || "");
+    }
+
+    async function loadMemories() {
+      const params = new URLSearchParams();
+      const q = $("memSearchInput").value.trim();
+      const scope = $("memScopeSelect").value;
+      if (q) params.set("q", q);
+      if (scope) params.set("scope", scope);
+      const data = await apiFetch("/api/memories?" + params.toString());
+      cachedMemories = data.memories || [];
+      const listEl = $("memList");
+      if (cachedMemories.length === 0) {
+        listEl.innerHTML = '<div class="empty">没有匹配的记忆记录</div>';
+        $("memDetailHeader").style.display = "none";
+        $("memDetailPane").innerHTML = '<div class="empty">暂无记忆记录</div>';
+        return;
+      }
+      listEl.innerHTML = cachedMemories
+        .map((m) => {
+          const isActive = activeMemId === m.id;
+          return (
+            '<div class="session-item' + (isActive ? " active" : "") + '" data-mem-id="' + escapeHtml(m.id) + '">' +
+              '<div class="session-top">' +
+                '<div class="session-id">' + escapeHtml(m.id) + '</div>' +
+                '<div class="badges">' +
+                  '<span class="badge channel">' + escapeHtml(m.scope.kind) + '</span>' +
+                  '<span class="badge ' + (m.trust === "owner" ? "active" : "pi") + '">' + escapeHtml(m.trust) + '</span>' +
+                '</div>' +
+              '</div>' +
+              '<div class="session-preview">' + escapeHtml(m.content) + '</div>' +
+              '<div class="session-meta">' +
+                '<span>' + escapeHtml((m.tags || []).join(", ") || "无标签") + '</span>' +
+                '<span>' + escapeHtml(formatTime(m.createdAt)) + '</span>' +
+              '</div>' +
+            '</div>'
+          );
+        })
+        .join("");
+
+      listEl.querySelectorAll(".session-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          selectMemory(el.getAttribute("data-mem-id"));
+        });
+      });
+
+      if (activeMemId && cachedMemories.some((m) => m.id === activeMemId)) {
+        selectMemory(activeMemId);
+      }
+    }
+
+    function selectMemory(id) {
+      activeMemId = id;
+      const m = cachedMemories.find((item) => item.id === id);
+      if (!m) return;
+      document.querySelectorAll("#memList .session-item").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-mem-id") === id);
+      });
+      $("memDetailHeader").style.display = "flex";
+      $("memDetailTitle").textContent = m.id;
+      $("memDetailSub").textContent = [
+        "范围: " + formatMemScope(m.scope),
+        "来源: " + (m.source ? m.source.via : ""),
+        "信任: " + m.trust,
+        "引用次数: " + (m.useCount || 0),
+      ].filter(Boolean).join(" · ");
+      $("memDetailPane").innerHTML =
+        '<div class="card">' +
+          '<div class="kv"><b>记忆内容</b><div style="margin-top:6px;white-space:pre-wrap;line-height:1.6">' + escapeHtml(m.content) + '</div></div>' +
+          '<div class="kv"><b>标签</b>' + escapeHtml((m.tags || []).join(", ") || "无") + '</div>' +
+          '<div class="kv"><b>主体</b>' + escapeHtml(JSON.stringify(m.subject || {})) + '</div>' +
+          '<div class="kv"><b>范围明细</b>' + escapeHtml(JSON.stringify(m.scope || {})) + '</div>' +
+          '<div class="kv"><b>创建时间</b>' + escapeHtml(formatTime(m.createdAt)) + '</div>' +
+          (m.lastUsedAt ? '<div class="kv"><b>最近使用</b>' + escapeHtml(formatTime(m.lastUsedAt)) + '</div>' : '') +
+        '</div>';
+    }
+
     function switchTab(tab) {
       activeTab = tab;
       $("tabHistory").classList.toggle("active", tab === "history");
       $("tabSchedules").classList.toggle("active", tab === "schedules");
+      $("tabMemories").classList.toggle("active", tab === "memories");
       $("historyView").style.display = tab === "history" ? "grid" : "none";
       $("schedulesView").style.display = tab === "schedules" ? "grid" : "none";
+      $("memoriesView").style.display = tab === "memories" ? "grid" : "none";
       refreshAll();
     }
 
@@ -723,6 +857,10 @@ export function renderAdminUi(): string {
       try {
         if (activeTab === "schedules") {
           await loadJobs();
+          return;
+        }
+        if (activeTab === "memories") {
+          await loadMemories();
           return;
         }
         await Promise.all([loadStats(), loadSessions()]);
@@ -738,6 +876,48 @@ export function renderAdminUi(): string {
 
     $("tabHistory").addEventListener("click", () => switchTab("history"));
     $("tabSchedules").addEventListener("click", () => switchTab("schedules"));
+    $("tabMemories").addEventListener("click", () => switchTab("memories"));
+    $("memScopeSelect").addEventListener("change", loadMemories);
+    $("memSearchInput").addEventListener("input", () => {
+      clearTimeout(memSearchTimer);
+      memSearchTimer = setTimeout(loadMemories, 200);
+    });
+    $("memTargetSelect").addEventListener("change", () => {
+      $("memSessionInput").style.display = $("memTargetSelect").value === "conversation" ? "block" : "none";
+    });
+    $("memAddBtn").addEventListener("click", async () => {
+      const content = $("memContentInput").value.trim();
+      if (!content) {
+        alert("请输入记忆内容");
+        return;
+      }
+      const target = $("memTargetSelect").value;
+      const sessionId = $("memSessionInput").value.trim();
+      const tags = $("memTagsInput").value
+        .split(/[,，]/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      try {
+        const res = await apiFetch("/api/memories", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content, target, sessionId: sessionId || undefined, tags }),
+        });
+        $("memContentInput").value = "";
+        $("memTagsInput").value = "";
+        activeMemId = res.fact && res.fact.id ? res.fact.id : null;
+        await loadMemories();
+      } catch (err) {
+        alert("保存失败：" + (err && err.message ? err.message : String(err)));
+      }
+    });
+    $("memDeleteBtn").addEventListener("click", async () => {
+      if (!activeMemId) return;
+      if (!confirm("确认遗忘并撤销记忆 " + activeMemId + "？")) return;
+      await apiFetch("/api/memories/" + encodeURIComponent(activeMemId), { method: "DELETE" });
+      activeMemId = null;
+      await loadMemories();
+    });
     $("jobRunBtn").addEventListener("click", async () => {
       if (!activeJobId) return;
       await apiFetch("/api/schedules/" + encodeURIComponent(activeJobId) + "/run", { method: "POST" });

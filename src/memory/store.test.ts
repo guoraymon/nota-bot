@@ -185,4 +185,32 @@ describe("MemoryStore & rules", () => {
     expect(store.forget(actor, res.fact.id).ok).toBe(true);
     expect(store.search(view, "支付")).toHaveLength(0);
   });
+
+  test("listAll filters by scope and keyword and revokeById revokes directly", () => {
+    store = new MemoryStore({ dbPath: ":memory:" });
+    const owner: MemoryActor = {
+      channel: "dingtalk",
+      sessionId: "admin",
+      isGroup: false,
+      userId: "owner1",
+      isOwner: true,
+    };
+    const r1 = store.save({ actor: owner, content: "全局约定：先给结论", target: "bot", tags: ["约定"] });
+    const r2 = store.save({
+      actor: { ...owner, sessionId: "dingtalk-group-1", isGroup: true },
+      content: "群内每周一开站会",
+      target: "conversation",
+    });
+    expect(r1.ok && r2.ok).toBe(true);
+    if (!r1.ok || !r2.ok) return;
+
+    expect(store.listAll()).toHaveLength(2);
+    expect(store.listAll({ scopeKind: "public" })).toHaveLength(1);
+    expect(store.listAll({ q: "站会" })).toHaveLength(1);
+
+    expect(store.revokeById(r1.fact.id)).toBe(true);
+    expect(store.revokeById(r1.fact.id)).toBe(false);
+    expect(store.listAll()).toHaveLength(1);
+    expect(store.listAll({ includeRevoked: true })).toHaveLength(2);
+  });
 });

@@ -20,6 +20,10 @@
       "persona": "example"
     }
   ],
+  "owners": {
+    "dingtalk": [],
+    "qq": []
+  },
   "pi": {
     "cwd": ".",
     "noTools": true,

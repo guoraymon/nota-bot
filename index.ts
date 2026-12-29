@@ -9,6 +9,7 @@ import { OutboundDeliveryRegistry } from "./src/delivery";
 import { startDingTalkBot } from "./src/dingtalk";
 import { HostToolServer, type McpToolDefinition } from "./src/mcp/host-tool-server";
 import { ScopedFsGuard } from "./src/mcp/scoped-fs";
+import { MemorySnapshotInjector } from "./src/memory/injector";
 import { MemoryStore } from "./src/memory/store";
 import { createMemoryTools, inferMemoryContext } from "./src/memory/tools";
 import { resolvePersona } from "./src/persona";
@@ -82,6 +83,7 @@ stoppers.push(() => scheduleStore.close());
 
 const memoryStore = new MemoryStore();
 stoppers.push(() => memoryStore.close());
+const memoryInjector = new MemorySnapshotInjector({ store: memoryStore });
 const memoryTools = createMemoryTools(memoryStore, () => undefined);
 const scheduleTools = createScheduleTools({ store: scheduleStore, scheduler, safety });
 
@@ -95,6 +97,7 @@ if (config.admin?.enabled) {
     reader: historyReader,
     scheduler,
     scheduleStore,
+    memoryStore,
     host: config.admin.host,
     port: config.admin.port,
     token: config.admin.token,
@@ -139,6 +142,13 @@ const SCHEDULE_TOOLS_PROMPT = [
   "创建定时任务时，`prompt` 必须自包含（运行时没有聊天历史）；创建成功后务必用自然语言向用户复述任务内容、执行时间与时区。",
   "修改或删除任务前先调用 `schedule_list` 确认任务 ID，不要猜测。",
   "当用户要求审查某个已配置仓库前一天、指定日期或指定范围的提交是否有严重问题时，优先调用 `run_code_review`（会先 fetch 远端分支并用严格事故拦截标准只读审查，查完直接推送结果）；不要用 `ask_code_assistant` 代替。",
+].join("\n");
+
+const MEMORY_TOOLS_PROMPT = [
+  "## 长期记忆工具说明",
+  "当你识别到值得长期保留的事实（如用户偏好、常用约定、长期负责的项目背景）时，可调用 `memory_save` 保存；不要保存一次性闲聊、临时状态或密码/密钥。",
+  "当用户询问是否记得某事，或需要回顾历史背景时，调用 `memory_search` 检索可见记忆。",
+  "当旧记忆过时或需要删除时，先调用 `memory_search` 确认 ID，再调用 `memory_forget` 撤销。`target: \"bot\"`（全局记忆）仅管理员/owner 可写。",
 ].join("\n");
 
 const HYBRID_SUBTASK_PROMPT = [
@@ -361,12 +371,12 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt: joinPrompts(CHAT_CONVENTIONS_PROMPT, HYBRID_MAIN_PROMPT, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
+    workspacePrompt: joinPrompts(CHAT_CONVENTIONS_PROMPT, HYBRID_MAIN_PROMPT, SCHEDULE_TOOLS_PROMPT, MEMORY_TOOLS_PROMPT, stickerPrompt),
   });
 
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
 
-  agent = {
+  agent = memoryInjector.wrap({
     async ask(sessionId, prompt, options) {
       const trimmed = prompt.trim();
       if (trimmed === "/cancel" || trimmed === "/stop") {
@@ -396,7 +406,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
         toolServer.unregisterTurn(turnId);
       }
     },
-  };
+  });
   console.log(`Using PiBridge (main) -> ClaudeBridge (taskAgent MCP tool at ${mcpEndpoint.url})`);
 } else if (config.agent === "claude") {
   const allowedPaths = config.allowedPaths ?? [];
@@ -471,10 +481,10 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt: joinPrompts(CHAT_CONVENTIONS_PROMPT, workspacePrompt, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
+    workspacePrompt: joinPrompts(CHAT_CONVENTIONS_PROMPT, workspacePrompt, SCHEDULE_TOOLS_PROMPT, MEMORY_TOOLS_PROMPT, stickerPrompt),
   });
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
-  agent = {
+  agent = memoryInjector.wrap({
     async ask(sessionId, prompt, options) {
       const turnId = options?.turnId ?? randomUUID();
       const memCtx = inferMemoryContext(sessionId, options?.actor);
@@ -494,7 +504,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
         toolServer.unregisterTurn(turnId);
       }
     },
-  };
+  });
   console.log("Using PiBridge");
 }
 
@@ -532,6 +542,7 @@ async function startQQChannel(
           channel: "qq",
           isGroup: false,
           userId: msg.author.id,
+          isOwner: Boolean(config.owners?.qq?.includes(msg.author.id)),
           deliveryTarget: {
             channel: "qq",
             channelKey: label,
@@ -582,6 +593,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
       agent,
       systemPromptFile,
       stickers,
+      ownerIds: config.owners?.dingtalk,
     });
     deliveryRegistry.register("dingtalk", label, {
       send: (target, content) =>

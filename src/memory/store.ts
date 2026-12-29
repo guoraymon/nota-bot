@@ -319,6 +319,46 @@ export class MemoryStore {
     return { ok: true };
   }
 
+  listAll(filter: {
+    q?: string;
+    scopeKind?: MemoryScope["kind"];
+    includeRevoked?: boolean;
+    limit?: number;
+  } = {}): MemoryFact[] {
+    const clauses: string[] = [];
+    const params: string[] = [];
+
+    if (!filter.includeRevoked) {
+      clauses.push("revoked_at IS NULL");
+    }
+    if (filter.scopeKind) {
+      clauses.push("scope_kind = ?");
+      params.push(filter.scopeKind);
+    }
+    if (filter.q && filter.q.trim()) {
+      const tokens = filter.q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      for (const token of tokens) {
+        clauses.push("(LOWER(content) LIKE ? OR LOWER(tags_text) LIKE ? OR LOWER(id) LIKE ?)");
+        const pattern = `%${token}%`;
+        params.push(pattern, pattern, pattern);
+      }
+    }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(500, Math.floor(filter.limit ?? 100)));
+    const rows = this.db
+      .query(`SELECT * FROM memory_facts ${where} ORDER BY created_at DESC LIMIT ${limit}`)
+      .all(...params) as FactRow[];
+    return rows.map(rowToFact);
+  }
+
+  revokeById(id: string): boolean {
+    const res = this.db
+      .prepare("UPDATE memory_facts SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL")
+      .run(Date.now(), id);
+    return res.changes > 0;
+  }
+
   close(): void {
     this.db.close();
   }

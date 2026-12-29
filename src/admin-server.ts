@@ -1,5 +1,7 @@
 import { renderAdminUi } from "./admin-ui";
 import { formatDeliveryTargetSummary } from "./delivery";
+import type { MemoryStore } from "./memory/store";
+import type { MemoryChannel, MemoryScope, MemoryTarget } from "./memory/types";
 import type { Scheduler } from "./scheduler/scheduler";
 import type { ScheduleStore } from "./scheduler/store";
 import type { HistoryChannel, HistorySource, SessionHistoryReader } from "./session-history";
@@ -8,6 +10,7 @@ export interface AdminServerOptions {
   reader: SessionHistoryReader;
   scheduler?: Scheduler;
   scheduleStore?: ScheduleStore;
+  memoryStore?: MemoryStore;
   host?: string;
   port?: number;
   token?: string;
@@ -16,6 +19,9 @@ export interface AdminServerOptions {
 
 const VALID_SOURCES = new Set<HistorySource>(["pi", "claude"]);
 const VALID_CHANNELS = new Set<HistoryChannel>(["qq", "dingtalk", "task", "other"]);
+const VALID_MEMORY_SCOPES = new Set<MemoryScope["kind"]>(["public", "private", "conversation"]);
+const VALID_MEMORY_TARGETS = new Set<MemoryTarget>(["bot", "conversation", "self"]);
+const VALID_MEMORY_CHANNELS = new Set<MemoryChannel>(["qq", "dingtalk", "other"]);
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -31,6 +37,7 @@ export class AdminServer {
   private readonly reader: SessionHistoryReader;
   private readonly scheduler?: Scheduler;
   private readonly scheduleStore?: ScheduleStore;
+  private readonly memoryStore?: MemoryStore;
   private readonly host: string;
   private readonly port: number;
   private readonly token: string;
@@ -41,6 +48,7 @@ export class AdminServer {
     this.reader = options.reader;
     this.scheduler = options.scheduler;
     this.scheduleStore = options.scheduleStore;
+    this.memoryStore = options.memoryStore;
     this.host = options.host || "127.0.0.1";
     this.port = options.port ?? 3789;
     this.token = (options.token ?? "").trim();
@@ -82,7 +90,7 @@ export class AdminServer {
     return queryToken === this.token;
   }
 
-  private handleRequest(req: Request): Response {
+  private async handleRequest(req: Request): Promise<Response> {
     const url = new URL(req.url);
     const pathname = url.pathname;
 
@@ -110,6 +118,11 @@ export class AdminServer {
     // Scheduled jobs endpoints
     if (pathname === "/api/schedules" || pathname.startsWith("/api/schedules/")) {
       return this.handleScheduleRequest(req, url, pathname);
+    }
+
+    // Long-term memory endpoints
+    if (pathname === "/api/memories" || pathname.startsWith("/api/memories/")) {
+      return await this.handleMemoryRequest(req, url, pathname);
     }
 
     if (req.method !== "GET") {
@@ -254,6 +267,99 @@ export class AdminServer {
       }
       this.scheduler.deleteJob(id);
       return jsonResponse({ ok: true, source: job.source });
+    }
+
+    return jsonResponse({ error: "Not Found" }, 404);
+  }
+
+  private async handleMemoryRequest(req: Request, url: URL, pathname: string): Promise<Response> {
+    if (!this.memoryStore) {
+      return jsonResponse({ error: "Memory store not enabled" }, 404);
+    }
+
+    if (pathname === "/api/memories") {
+      if (req.method === "GET") {
+        const q = url.searchParams.get("q") ?? undefined;
+        const scopeParam = url.searchParams.get("scope") ?? undefined;
+        if (scopeParam && !VALID_MEMORY_SCOPES.has(scopeParam as MemoryScope["kind"])) {
+          return jsonResponse({ error: `Invalid scope: ${scopeParam}` }, 400);
+        }
+        const includeRevokedRaw = url.searchParams.get("includeRevoked");
+        const includeRevoked = includeRevokedRaw === "true" || includeRevokedRaw === "1";
+        const limitParam = url.searchParams.get("limit");
+        const limit =
+          limitParam !== null && Number.isFinite(Number(limitParam)) ? Number(limitParam) : undefined;
+        const memories = this.memoryStore.listAll({
+          q,
+          scopeKind: scopeParam as MemoryScope["kind"] | undefined,
+          includeRevoked,
+          limit,
+        });
+        return jsonResponse({ memories });
+      }
+
+      if (req.method === "POST") {
+        let body: Record<string, unknown>;
+        try {
+          const parsed = await req.json();
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return jsonResponse({ error: "Invalid JSON body" }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body" }, 400);
+        }
+
+        const content = typeof body.content === "string" ? body.content : "";
+        const targetRaw = body.target === undefined ? "bot" : String(body.target);
+        if (!VALID_MEMORY_TARGETS.has(targetRaw as MemoryTarget)) {
+          return jsonResponse({ error: `Invalid target: ${targetRaw}` }, 400);
+        }
+        const target = targetRaw as MemoryTarget;
+        const channelRaw = body.channel === undefined ? "other" : String(body.channel);
+        if (!VALID_MEMORY_CHANNELS.has(channelRaw as MemoryChannel)) {
+          return jsonResponse({ error: `Invalid channel: ${channelRaw}` }, 400);
+        }
+        const channel = channelRaw as MemoryChannel;
+        const sessionId = typeof body.sessionId === "string" && body.sessionId.trim() ? body.sessionId.trim() : "admin";
+        const userId = typeof body.userId === "string" && body.userId.trim() ? body.userId.trim() : undefined;
+        const tags = Array.isArray(body.tags)
+          ? body.tags.filter((t): t is string => typeof t === "string")
+          : undefined;
+
+        const saved = this.memoryStore.save({
+          actor: {
+            channel,
+            sessionId,
+            isGroup: target === "conversation",
+            userId,
+            isOwner: true,
+          },
+          content,
+          target,
+          tags,
+          via: "admin",
+        });
+        if (!saved.ok) {
+          return jsonResponse({ error: saved.error }, 400);
+        }
+        return jsonResponse({ ok: true, fact: saved.fact }, 201);
+      }
+
+      return jsonResponse({ error: "Method Not Allowed" }, 405);
+    }
+
+    const deleteMatch = pathname.match(/^\/api\/memories\/([^/]+)$/);
+    if (deleteMatch) {
+      if (req.method !== "DELETE") {
+        return jsonResponse({ error: "Method Not Allowed" }, 405);
+      }
+      const id = decodeURIComponent(deleteMatch[1]!);
+      const removed = this.memoryStore.revokeById(id);
+      if (!removed) {
+        return jsonResponse({ error: "Memory not found" }, 404);
+      }
+      return jsonResponse({ ok: true });
     }
 
     return jsonResponse({ error: "Not Found" }, 404);
