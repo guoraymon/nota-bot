@@ -55,7 +55,7 @@ describe("GroupConversationGate", () => {
     ).toEqual({ action: "skip", reason: "command_requires_mention" });
   });
 
-  test("supports active follow-up window for same speaker, touch, cap, and expiry", () => {
+  test("supports group-wide active follow-up window for any speaker, touch, cap, and expiry", () => {
     let clock = 10_000;
     const gate = new GroupConversationGate({
       windowMs: 60_000,
@@ -68,32 +68,36 @@ describe("GroupConversationGate", () => {
       reason: "no_active_window",
     });
 
-    // Explicit trigger opens window
-    gate.activate("g1", "u1", false);
+    // Explicit trigger opens group-wide window
+    gate.activate("g1", false);
 
-    // Media-only message from active speaker does not consume followup or close window
+    // Media-only message does not consume followup or close window
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "", isMediaOnly: true }))).toEqual({
       action: "skip",
       reason: "media_only",
     });
 
-    // 1st follow-up
+    // 1st follow-up from a different member also triggers within the active window
     clock += 20_000;
-    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "以后叫他徐哥~" }))).toEqual({
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "大胆说" }))
+    ).toEqual({
       action: "trigger_followup",
       reason: "active_window",
     });
-    gate.activate("g1", "u1", true);
+    gate.activate("g1", true);
 
     // touch extends expiry without incrementing consecutiveFollowups
     clock += 50_000;
-    gate.touch("g1", "u1");
+    gate.touch("g1");
     clock += 50_000;
-    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "记好了没" }))).toEqual({
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u3", text: "我也听着呢" }))
+    ).toEqual({
       action: "trigger_followup",
       reason: "active_window",
     });
-    gate.activate("g1", "u1", true);
+    gate.activate("g1", true);
 
     // maxConsecutiveFollowups=2 reached
     clock += 5_000;
@@ -103,7 +107,7 @@ describe("GroupConversationGate", () => {
     });
 
     // Expiry closes window
-    gate.activate("g1", "u1", false);
+    gate.activate("g1", false);
     clock += 60_001;
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还在吗" }))).toEqual({
       action: "skip",
@@ -111,35 +115,65 @@ describe("GroupConversationGate", () => {
     });
   });
 
-  test("closes active window after maxOtherMessagesInWindow from other speakers", () => {
+  test("allows @other and reply_to_other during active window without pausing bot", () => {
     const gate = new GroupConversationGate({
+      triggerNames: ["小怜"],
       windowMs: 60_000,
-      maxOtherMessagesInWindow: 2,
       now: () => 10_000,
     });
 
-    gate.activate("g1", "u1", false);
-
+    // Outside active window -> skipped
     expect(
-      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "我也看到了" }))
-    ).toEqual({ action: "skip", reason: "different_speaker" });
-
-    // Still open after 1 other message
-    expect(
-      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "补充一句" }))
-    ).toEqual({ action: "trigger_followup", reason: "active_window" });
-
-    // 2nd other message closes the window
-    expect(
-      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "对对对", hasMentionOthers: true }))
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "@Bob 是他", hasMentionOthers: true }))
     ).toEqual({ action: "skip", reason: "mention_others" });
     expect(
-      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u3", text: "哈哈确实" }))
-    ).toEqual({ action: "skip", reason: "no_active_window" });
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "怎么不回我", isReplyToOther: true }))
+    ).toEqual({ action: "skip", reason: "reply_to_other" });
 
+    gate.activate("g1", false);
+
+    // Inside active window -> allowed as follow-up for any member
     expect(
-      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "我再说一句" }))
-    ).toEqual({ action: "skip", reason: "no_active_window" });
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "@Bob 是他", hasMentionOthers: true }))
+    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "怎么不回我", isReplyToOther: true }))
+    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+
+    // Telling someone else to be quiet does not pause bot
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "@Bob 别说话", hasMentionOthers: true }))
+    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "闭嘴", isReplyToOther: true }))
+    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+  });
+
+  test("recordSkip closes window after maxConsecutiveSkips and reply resets skip counter", () => {
+    const gate = new GroupConversationGate({
+      windowMs: 60_000,
+      maxConsecutiveSkips: 2,
+      now: () => 10_000,
+    });
+
+    gate.activate("g1", false);
+    expect(gate.recordSkip("g1")).toBe(false);
+
+    // Still open after 1 skip
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "继续聊" }))).toEqual({
+      action: "trigger_followup",
+      reason: "active_window",
+    });
+
+    // A reply resets consecutiveSkips to 0
+    gate.activate("g1", true);
+    expect(gate.recordSkip("g1")).toBe(false);
+    expect(gate.recordSkip("g1")).toBe(true);
+
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还在吗" }))).toEqual({
+      action: "skip",
+      reason: "no_active_window",
+    });
   });
 
   test("handles pause phrases, re-engagement by name, clear, and reset", () => {
@@ -152,7 +186,7 @@ describe("GroupConversationGate", () => {
     });
 
     expect(isPausePhrase("先别说话")).toBe(true);
-    gate.activate("g1", "u1", false);
+    gate.activate("g1", false);
 
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "先别说话" }))).toEqual({
       action: "pause",
@@ -174,7 +208,7 @@ describe("GroupConversationGate", () => {
     });
 
     // clear drops active window only
-    gate.activate("g1", "u1", false);
+    gate.activate("g1", false);
     gate.clear("g1");
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "补充" }))).toEqual({
       action: "skip",
@@ -182,7 +216,7 @@ describe("GroupConversationGate", () => {
     });
 
     // reset clears pause & active state
-    gate.activate("g1", "u1", false);
+    gate.activate("g1", false);
     gate.reset("g1");
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "补充" }))).toEqual({
       action: "skip",

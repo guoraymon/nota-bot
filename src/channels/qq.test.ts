@@ -22,6 +22,7 @@ import {
   extractQQInput,
   mergeQQBatch,
   mergeQQImageUrls,
+  normalizeQQMentions,
   resolveQQRawContent,
   stripQQBotMentions,
 } from "./qq-parser";
@@ -356,6 +357,32 @@ describe("extractQQInput & batch helpers", () => {
       "1906840069"
     );
     expect(cleaned).toBe("你看 <@OTHER_OPENID> 说的对吗");
+  });
+
+  test("normalizeQQMentions strips self mention and maps other member openids to nicknames when available", () => {
+    const normalized = normalizeQQMentions(
+      "<@781E2AB52545388EEA7AE2F7C1F95502> <@A2044F3AC281FFAAD976B2762A67D211> <@!USER_2> <@NO_NAME> 这是徐哥~",
+      [
+        { is_you: true, id: "781E2AB52545388EEA7AE2F7C1F95502", scope: "single" },
+        { is_you: false, id: "A2044F3AC281FFAAD976B2762A67D211", nickname: "两年半泡仔", scope: "single" },
+        { is_you: false, member_openid: "USER_2", username: "老王", scope: "single" },
+        { is_you: false, id: "NO_NAME", scope: "single" },
+      ]
+    );
+    expect(normalized).toBe("@两年半泡仔 @老王 <@NO_NAME> 这是徐哥~");
+
+    const parsed = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "<@781E2AB52545388EEA7AE2F7C1F95502> <@A2044F3AC281FFAAD976B2762A67D211> 是他",
+        mentions: [
+          { is_you: true, id: "781E2AB52545388EEA7AE2F7C1F95502", scope: "single" },
+          { is_you: false, id: "A2044F3AC281FFAAD976B2762A67D211", nickname: "两年半泡仔", scope: "single" },
+        ],
+      },
+    });
+    expect(parsed.text).toBe("@两年半泡仔 是他");
+    expect(parsed.hasMentionOthers).toBe(true);
   });
 
   test("extractQQInput strips bot_openid mention for commands and bare mentions in GROUP_MESSAGE_CREATE", () => {

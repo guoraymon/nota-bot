@@ -243,6 +243,29 @@ export function stripQQBotMentions(
   return result.trim();
 }
 
+export function normalizeQQMentions(
+  content: string,
+  mentions?: QQBotInboundMessage["mentions"],
+  botAppId?: string
+): string {
+  let result = stripQQBotMentions(content, mentions, botAppId);
+  if (Array.isArray(mentions)) {
+    for (const m of mentions) {
+      if (!m || m.is_you === true || m.scope === "all") continue;
+      const displayName = (m.nickname ?? m.username ?? "").trim();
+      if (!displayName) continue;
+      for (const candidate of [m.id, m.member_openid, m.user_openid]) {
+        if (typeof candidate !== "string") continue;
+        const trimmed = candidate.trim();
+        if (!trimmed) continue;
+        const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        result = result.replace(new RegExp(`<@!?${escaped}>`, "g"), `@${displayName}`);
+      }
+    }
+  }
+  return result.trim();
+}
+
 export function mergeQQImageUrls(
   backgroundUrls: readonly string[],
   currentUrls: readonly string[],
@@ -284,7 +307,7 @@ export function extractQQInput(params: {
   refEntry?: RefEntry;
 }): ExtractedQQInput {
   const { msg, quote, refEntry } = params;
-  const rawText = stripQQBotMentions(msg.content ?? "", msg.mentions);
+  const rawText = normalizeQQMentions(msg.content ?? "", msg.mentions);
   const isCommand = QQ_ALL_COMMANDS.has(rawText);
 
   const currentAtts = summarizeAttachments(msg.attachments, {

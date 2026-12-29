@@ -34,8 +34,8 @@ import {
   extractQQInput,
   mergeQQBatch,
   mergeQQImageUrls,
+  normalizeQQMentions,
   resolveQQRawContent,
-  stripQQBotMentions,
   type QQBatchItem,
 } from "./qq-parser";
 
@@ -510,7 +510,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       stripBotMention: true,
       parseFaceTags: true,
       transform: (content, ctx) =>
-        stripQQBotMentions(content, ctx.message.mentions, ctx.bot.appId),
+        normalizeQQMentions(content, ctx.message.mentions, ctx.bot.appId),
     })
   );
 
@@ -630,7 +630,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     const effectiveImageUrls = mergeQQImageUrls(unread?.imageUrls ?? [], imageUrls);
     const followupHint =
       meta.isGroup && !isCommand && meta.isFollowup
-        ? "[系统提示：对方刚刚正在和你对话，紧接着补充了下面这句话（未再 @ 你）。如果是在接着和你聊，请自然简短地接一句；如果明显已经转向和别人说话或话题已自然结束无需再接，请只回复 [SKIP]]"
+        ? "[系统提示：群里刚刚正在和你对话，群成员紧接着发了下面这句话（未再 @ 你）。如果是在接着跟你聊、起哄或补充信息，请简短自然地接一句；如果明显是群友之间自己聊天与你无关，或话题已自然结束无需再接，请只回复 [SKIP]]"
         : undefined;
     const prompt = [unreadContext, followupHint, basePrompt].filter(Boolean).join("\n\n");
     const scopeLabel = meta.isGroup
@@ -645,7 +645,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     );
 
     if (meta.isGroup && !isCommand && !meta.isFollowup) {
-      conversationGate.activate(meta.sessionId, meta.authorId, false);
+      conversationGate.activate(meta.sessionId, false);
     }
 
     const deliveryTarget: Extract<DeliveryTarget, { channel: "qq" }> = {
@@ -677,22 +677,22 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       });
       const trimmedReply = reply.trim();
       if (meta.isFollowup && (!trimmedReply || trimmedReply === "[SKIP]")) {
-        conversationGate.clear(meta.sessionId);
+        const closed = conversationGate.recordSkip(meta.sessionId);
         logger.log({
           type: "interject_decision",
           label,
           groupKey: meta.sessionId,
           action: "skip_model",
-          reason: "model_skip",
+          reason: closed ? "model_skip_close" : "model_skip",
         });
         return;
       }
       if (meta.isGroup && !isCommand) {
-        conversationGate.activate(meta.sessionId, meta.authorId, Boolean(meta.isFollowup));
+        conversationGate.activate(meta.sessionId, Boolean(meta.isFollowup));
       }
       await sendReply(meta.sessionId, meta.replyTarget, reply);
       if (meta.isGroup && !isCommand) {
-        conversationGate.touch(meta.sessionId, meta.authorId);
+        conversationGate.touch(meta.sessionId);
         const cleanReply = stickers ? stickers.extract(reply).text : reply;
         if (cleanReply) {
           groupContext.recordBotReply(meta.sessionId, cleanReply);
