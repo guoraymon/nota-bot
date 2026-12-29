@@ -28,6 +28,7 @@ export interface PiBridgeOptions {
 export type PiAskOptions = AgentAskOptions;
 
 const MCP_TOKEN_ENV_VAR = "NOTA_MCP_TOKEN";
+const MCP_TURN_ENV_VAR = "NOTA_MCP_TURN_ID";
 const VISION_CACHE_MAX_ENTRIES = 500;
 
 const DEFAULT_VISION_PROMPT = [
@@ -168,6 +169,7 @@ export class PiBridge implements AgentBridge {
           url: mcp.url,
           headers: {
             Authorization: `Bearer \${${MCP_TOKEN_ENV_VAR}}`,
+            "X-Nota-Turn": `\${${MCP_TURN_ENV_VAR}}`,
           },
           exposure: "direct",
         },
@@ -193,6 +195,10 @@ export class PiBridge implements AgentBridge {
     if (inbound && !inbound.allowed) {
       console.warn(`[Safety] blocked inbound for ${sessionId}: ${inbound.reason}`);
       return Promise.resolve(inbound.replyText ?? "这个话题不太方便聊。");
+    }
+
+    if (options.ephemeral) {
+      return this.run(sessionId, prompt, options);
     }
 
     const epoch = this.sessionEpochs.get(sessionId);
@@ -287,7 +293,9 @@ export class PiBridge implements AgentBridge {
       ].join("\n");
     }
 
-    const args = ["-p", "--session-id", sessionId];
+    const args = options.ephemeral
+      ? ["-p", "--no-session"]
+      : ["-p", "--session-id", sessionId];
     if (this.model) {
       args.push("--model", this.model);
     }
@@ -318,7 +326,11 @@ export class PiBridge implements AgentBridge {
       args.push("--no-tools", "--no-mcp");
     }
     const env = this.mcpServer
-      ? { ...process.env, [MCP_TOKEN_ENV_VAR]: this.mcpServer.token }
+      ? {
+          ...process.env,
+          [MCP_TOKEN_ENV_VAR]: this.mcpServer.token,
+          [MCP_TURN_ENV_VAR]: options.turnId ?? "",
+        }
       : process.env;
 
     const proc = Bun.spawn([this.bin, ...args], {

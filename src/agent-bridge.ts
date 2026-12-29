@@ -26,6 +26,7 @@ export interface AgentAskOptions {
   signal?: AbortSignal;
   actor?: AgentActorContext;
   ephemeral?: boolean;
+  turnId?: string;
 }
 
 export interface AgentBridge {

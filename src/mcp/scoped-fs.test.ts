@@ -97,4 +97,63 @@ describe("HostToolServer + ScopedFsGuard", () => {
     });
     expect(cfgFile.body.result.isError).toBe(true);
   });
+
+  test("isolates tool visibility and context per X-Nota-Turn header", async () => {
+    const scopedServer = new HostToolServer([
+      {
+        name: "chat_only",
+        description: "chat tool",
+        inputSchema: { type: "object", properties: {} },
+        scopes: ["chat"],
+        handler: (_args, ctx) => `chat:${ctx?.sessionId ?? "none"}`,
+      },
+      {
+        name: "sched_only",
+        description: "scheduled tool",
+        inputSchema: { type: "object", properties: {} },
+        scopes: ["scheduled"],
+        handler: (_args, ctx) => `sched:${ctx?.sessionId ?? "none"}`,
+      },
+    ]);
+    const ep = scopedServer.start();
+    try {
+      scopedServer.registerTurn("turn-chat", {
+        turnId: "turn-chat",
+        scope: "chat",
+        sessionId: "s-chat",
+      });
+      scopedServer.registerTurn("turn-sched", {
+        turnId: "turn-sched",
+        scope: "scheduled",
+        sessionId: "s-sched",
+      });
+
+      const rpc = async (turnId: string, method: string, params?: Record<string, unknown>) => {
+        const res = await fetch(ep.url, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${ep.token}`,
+            "X-Nota-Turn": turnId,
+          },
+          body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+        });
+        return (await res.json()) as any;
+      };
+
+      const chatList = await rpc("turn-chat", "tools/list");
+      expect(chatList.result.tools.map((t: any) => t.name)).toEqual(["chat_only"]);
+
+      const schedList = await rpc("turn-sched", "tools/list");
+      expect(schedList.result.tools.map((t: any) => t.name)).toEqual(["sched_only"]);
+
+      const denied = await rpc("turn-sched", "tools/call", { name: "chat_only", arguments: {} });
+      expect(denied.result.isError).toBe(true);
+
+      const allowed = await rpc("turn-sched", "tools/call", { name: "sched_only", arguments: {} });
+      expect(allowed.result.content[0].text).toBe("sched:s-sched");
+    } finally {
+      scopedServer.stop();
+    }
+  });
 });

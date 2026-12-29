@@ -57,6 +57,7 @@ export function createMemoryTools(
   return [
     {
       name: "memory_save",
+      scopes: ["chat"],
       description:
         "Save a concise, durable fact (user preference, recurring convention, project background) to long-term memory so it persists across /new or /reset. Do not save transient chit-chat or secrets.",
       inputSchema: {
@@ -81,8 +82,8 @@ export function createMemoryTools(
         required: ["content"],
         additionalProperties: false,
       },
-      handler: (args) => {
-        const ctx = getContext();
+      handler: (args, turnCtx) => {
+        const ctx = turnCtx?.memoryContext ?? getContext();
         if (!ctx) {
           return "当前缺少会话上下文，无法保存记忆。";
         }
@@ -111,6 +112,7 @@ export function createMemoryTools(
     },
     {
       name: "memory_search",
+      scopes: ["chat", "scheduled"],
       description:
         "Search long-term memory visible in the current chat by keywords or tags. Call this when the user asks whether you remember something or when prior context may help.",
       inputSchema: {
@@ -129,8 +131,8 @@ export function createMemoryTools(
         additionalProperties: false,
       },
       annotations: { readOnlyHint: true },
-      handler: (args) => {
-        const ctx = getContext();
+      handler: (args, turnCtx) => {
+        const ctx = turnCtx?.memoryContext ?? getContext();
         if (!ctx) {
           return "当前缺少会话上下文，无法检索记忆。";
         }
@@ -152,6 +154,7 @@ export function createMemoryTools(
     },
     {
       name: "memory_forget",
+      scopes: ["chat"],
       description:
         "Revoke (forget) an outdated or incorrect memory by its ID (e.g. mem_a1b2c3d4). Search first if you do not know the ID.",
       inputSchema: {
@@ -166,8 +169,8 @@ export function createMemoryTools(
         additionalProperties: false,
       },
       annotations: { destructiveHint: true },
-      handler: (args) => {
-        const ctx = getContext();
+      handler: (args, turnCtx) => {
+        const ctx = turnCtx?.memoryContext ?? getContext();
         if (!ctx) {
           return "当前缺少会话上下文，无法遗忘记忆。";
         }

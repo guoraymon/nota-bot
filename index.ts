@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { QQBot } from "@tencent-connect/qqbot-nodejs";
 import { AdminServer } from "./src/admin-server";
@@ -9,16 +10,18 @@ import { startDingTalkBot } from "./src/dingtalk";
 import { HostToolServer, type McpToolDefinition } from "./src/mcp/host-tool-server";
 import { ScopedFsGuard } from "./src/mcp/scoped-fs";
 import { MemoryStore } from "./src/memory/store";
-import { createMemoryTools, inferMemoryContext, type MemoryTurnContext } from "./src/memory/tools";
+import { createMemoryTools, inferMemoryContext } from "./src/memory/tools";
 import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 import { SafetyGuard } from "./src/safety";
 import { Scheduler } from "./src/scheduler/scheduler";
 import { ScheduleStore } from "./src/scheduler/store";
+import { createScheduleTools } from "./src/scheduler/tools";
 import type { DeliveryTarget } from "./src/scheduler/types";
 import { SessionHistoryReader } from "./src/session-history";
 import { StickerLibrary } from "./src/stickers";
 import { createCodeReviewHandler, validateCodeReviewConfig } from "./src/tasks/code-review";
+import { createPromptTaskHandler } from "./src/tasks/prompt";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
@@ -74,8 +77,8 @@ stoppers.push(() => scheduleStore.close());
 
 const memoryStore = new MemoryStore();
 stoppers.push(() => memoryStore.close());
-let activeMemoryContext: MemoryTurnContext | undefined;
-const memoryTools = createMemoryTools(memoryStore, () => activeMemoryContext);
+const memoryTools = createMemoryTools(memoryStore, () => undefined);
+const scheduleTools = createScheduleTools({ store: scheduleStore, scheduler, safety });
 
 if (config.admin?.enabled) {
   const historyReader = new SessionHistoryReader({
@@ -115,6 +118,13 @@ const HYBRID_MAIN_PROMPT = [
   "如果用户明确要求停止、取消或先不查了，调用 `cancel_code_assistant` 中断当前后台查询。",
   "构造 `question` 时请只提炼与代码逻辑相关的技术条件，保持简短聚焦；后台代码助手仅支持只读文件查阅和只读 `git` 查询，无法修改代码或查询线上数据，不要传入线上账号、个人隐私，也不要自行发散附加用户未要求的额外细节。",
   "后台查完后系统会把结果交给你整理转述；当前助手仅支持只读查阅代码、配置与 git 记录，无法修改代码、执行脚本/命令、操作线上环境或承接复杂开发/运维任务。遇到这类超出能力范围的请求时，请直接用温和自然的角色口吻友好说明做不了（必要时可补充排查思路），不要勉强派给后台尝试。",
+].join("\n");
+
+const SCHEDULE_TOOLS_PROMPT = [
+  "## 定时任务工具说明",
+  "当用户要求定时提醒或周期播报时，可使用 `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete` / `schedule_run` 管理当前会话的定时任务。",
+  "创建定时任务时，`prompt` 必须自包含（运行时没有聊天历史）；创建成功后务必用自然语言向用户复述任务内容、执行时间与时区。",
+  "修改或删除任务前先调用 `schedule_list` 确认任务 ID，不要猜测。",
 ].join("\n");
 
 const HYBRID_SUBTASK_PROMPT = [
@@ -171,17 +181,10 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     return true;
   };
 
-  let activeTurn:
-    | {
-        sessionId: string;
-        systemPromptFile?: string;
-        onProgress?: (text: string) => void | Promise<void>;
-      }
-    | undefined;
-
   const toolServer = new HostToolServer([
     {
       name: "ask_code_assistant",
+      scopes: ["chat"],
       description:
         "Submit a project codebase, game formula, config, or protocol lookup to the background read-only code research assistant. Automatically cancels any still-running background task in the same chat session. Set continue=true to resume the previous completed code-assistant session with follow-up context.",
       inputSchema: {
@@ -199,14 +202,13 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
         required: ["question"],
         additionalProperties: false,
       },
-      handler: (args) => {
+      handler: (args, turnCtx) => {
         const question = String(args.question ?? "").trim();
         if (!question) {
           throw new Error("question must not be empty");
         }
         const shouldContinue = args.continue === true;
-        const turn = activeTurn;
-        const chatSessionId = turn?.sessionId ?? "unknown";
+        const chatSessionId = turnCtx?.sessionId ?? "unknown";
 
         let state = sessionTasks.get(chatSessionId);
         if (!state) {
@@ -241,7 +243,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
             }
             state.lastTaskSessionId = taskSessionId;
 
-            if (!turn?.onProgress) {
+            if (!turnCtx?.onProgress) {
               console.warn(`[TaskAgent] ${taskSessionId} finished, but no onProgress callback to deliver result.`);
               return;
             }
@@ -250,10 +252,25 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
               "",
               findings,
             ].join("\n");
-            const finalReply = await piMain.ask(turn.sessionId, synthesisPrompt, {
-              systemPromptFile: turn.systemPromptFile,
+            const synthTurnId = randomUUID();
+            toolServer.registerTurn(synthTurnId, {
+              turnId: synthTurnId,
+              scope: "chat",
+              sessionId: chatSessionId,
+              systemPromptFile: turnCtx.systemPromptFile,
+              memoryContext: turnCtx.memoryContext,
+              deliveryTarget: turnCtx.deliveryTarget,
+              actor: turnCtx.actor,
             });
-            await turn.onProgress(finalReply);
+            try {
+              const finalReply = await piMain.ask(chatSessionId, synthesisPrompt, {
+                systemPromptFile: turnCtx.systemPromptFile,
+                turnId: synthTurnId,
+              });
+              await turnCtx.onProgress(finalReply);
+            } finally {
+              toolServer.unregisterTurn(synthTurnId);
+            }
           })
           .catch(async (err) => {
             if (state.active === activeEntry) {
@@ -263,9 +280,9 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
               return;
             }
             console.error(`[TaskAgent] background task ${taskSessionId} failed:`, err);
-            if (turn?.onProgress) {
+            if (turnCtx?.onProgress) {
               try {
-                await turn.onProgress("抱歉，刚才后台查代码时出了点状况，稍后再试一下吧。");
+                await turnCtx.onProgress("抱歉，刚才后台查代码时出了点状况，稍后再试一下吧。");
               } catch (notifyErr) {
                 console.error(`[TaskAgent] failed to notify error for ${taskSessionId}:`, notifyErr);
               }
@@ -278,14 +295,15 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     },
     {
       name: "cancel_code_assistant",
+      scopes: ["chat"],
       description: "Cancel the currently running background code research task for this chat session.",
       inputSchema: {
         type: "object",
         properties: {},
         additionalProperties: false,
       },
-      handler: () => {
-        const chatSessionId = activeTurn?.sessionId ?? "unknown";
+      handler: (_args, turnCtx) => {
+        const chatSessionId = turnCtx?.sessionId ?? "unknown";
         const cancelled = cancelSessionTask(chatSessionId);
         return cancelled
           ? "已中断当前正在运行的后台代码查询任务。请简短告知用户已停止。"
@@ -293,6 +311,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       },
     },
     ...memoryTools,
+    ...scheduleTools,
   ]);
   const mcpEndpoint = toolServer.start();
   stoppers.push(() => toolServer.stop());
@@ -308,8 +327,10 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt: joinPrompts(HYBRID_MAIN_PROMPT, stickerPrompt),
+    workspacePrompt: joinPrompts(HYBRID_MAIN_PROMPT, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
   });
+
+  scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
 
   agent = {
     async ask(sessionId, prompt, options) {
@@ -323,23 +344,22 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
         sessionTasks.delete(sessionId);
       }
 
-      const turn = {
+      const turnId = options?.turnId ?? randomUUID();
+      const memCtx = inferMemoryContext(sessionId, options?.actor);
+      toolServer.registerTurn(turnId, {
+        turnId,
+        scope: "chat",
         sessionId,
         systemPromptFile: options?.systemPromptFile,
         onProgress: options?.onProgress,
-      };
-      const memCtx = inferMemoryContext(sessionId, options?.actor);
-      activeTurn = turn;
-      activeMemoryContext = memCtx;
+        memoryContext: memCtx,
+        deliveryTarget: options?.actor?.deliveryTarget,
+        actor: options?.actor,
+      });
       try {
-        return await piMain.ask(sessionId, prompt, options);
+        return await piMain.ask(sessionId, prompt, { ...options, turnId });
       } finally {
-        if (activeTurn === turn) {
-          activeTurn = undefined;
-        }
-        if (activeMemoryContext === memCtx) {
-          activeMemoryContext = undefined;
-        }
+        toolServer.unregisterTurn(turnId);
       }
     },
   };
@@ -364,9 +384,10 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   });
   agent = claudeMain;
   codeReviewClaude = claudeMain;
+  scheduler.registerHandler(createPromptTaskHandler({ agent: claudeMain, safety }));
   console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
 } else {
-  const tools: McpToolDefinition[] = [...memoryTools];
+  const tools: McpToolDefinition[] = [...memoryTools, ...scheduleTools];
   let workspacePrompt: string | undefined;
   if (config.allowedPaths && config.allowedPaths.length > 0) {
     const fsGuard = new ScopedFsGuard(config.allowedPaths);
@@ -390,18 +411,27 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     timeoutMs: config.pi?.timeoutMs ?? (process.env.PI_TIMEOUT_MS ? Number(process.env.PI_TIMEOUT_MS) : undefined),
     safety,
     mcpServer: mcpEndpoint,
-    workspacePrompt: joinPrompts(workspacePrompt, stickerPrompt),
+    workspacePrompt: joinPrompts(workspacePrompt, SCHEDULE_TOOLS_PROMPT, stickerPrompt),
   });
+  scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
   agent = {
     async ask(sessionId, prompt, options) {
+      const turnId = options?.turnId ?? randomUUID();
       const memCtx = inferMemoryContext(sessionId, options?.actor);
-      activeMemoryContext = memCtx;
+      toolServer.registerTurn(turnId, {
+        turnId,
+        scope: "chat",
+        sessionId,
+        systemPromptFile: options?.systemPromptFile,
+        onProgress: options?.onProgress,
+        memoryContext: memCtx,
+        deliveryTarget: options?.actor?.deliveryTarget,
+        actor: options?.actor,
+      });
       try {
-        return await piMain.ask(sessionId, prompt, options);
+        return await piMain.ask(sessionId, prompt, { ...options, turnId });
       } finally {
-        if (activeMemoryContext === memCtx) {
-          activeMemoryContext = undefined;
-        }
+        toolServer.unregisterTurn(turnId);
       }
     },
   };

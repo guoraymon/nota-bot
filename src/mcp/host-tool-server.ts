@@ -1,4 +1,21 @@
 import { randomUUID } from "node:crypto";
+import type { AgentActorContext } from "../agent-bridge";
+import type { MemoryTurnContext } from "../memory/tools";
+import type { DeliveryTarget } from "../scheduler/types";
+
+export type McpTurnScope = "chat" | "scheduled";
+
+export interface McpTurnContext {
+  readonly turnId: string;
+  readonly scope: McpTurnScope;
+  readonly sessionId: string;
+  readonly systemPromptFile?: string;
+  readonly onProgress?: (text: string) => void | Promise<void>;
+  readonly memoryContext?: MemoryTurnContext;
+  readonly deliveryTarget?: DeliveryTarget;
+  readonly actor?: AgentActorContext;
+  readonly markSilent?: () => void;
+}
 
 export interface McpToolAnnotations {
   readOnlyHint?: boolean;
@@ -11,7 +28,9 @@ export interface McpToolDefinition {
   description: string;
   inputSchema: Record<string, unknown>;
   annotations?: McpToolAnnotations;
-  handler: (args: Record<string, unknown>) => Promise<string> | string;
+  /** Turn scopes where this tool is visible and callable. Defaults to ["chat"]. */
+  scopes?: readonly McpTurnScope[];
+  handler: (args: Record<string, unknown>, ctx?: McpTurnContext) => Promise<string> | string;
 }
 
 interface JsonRpcRequest {
@@ -25,20 +44,36 @@ interface JsonRpcRequest {
 }
 
 const MAX_BODY_BYTES = 65_536;
+const TURN_HEADER = "x-nota-turn";
+
+function isToolAllowedForScope(tool: McpToolDefinition, scope: McpTurnScope): boolean {
+  const allowed = tool.scopes ?? ["chat"];
+  return allowed.includes(scope);
+}
 
 /**
  * Lightweight local MCP Streamable HTTP server (inspired by IRIS HostToolServer).
  * Listens on 127.0.0.1 with an ephemeral port and random Bearer token.
+ * Supports per-turn context isolation via the `X-Nota-Turn` header.
  */
 export class HostToolServer {
   readonly token = randomUUID();
   private readonly tools = new Map<string, McpToolDefinition>();
+  private readonly turns = new Map<string, McpTurnContext>();
   private server?: ReturnType<typeof Bun.serve>;
 
   constructor(tools: readonly McpToolDefinition[]) {
     for (const tool of tools) {
       this.tools.set(tool.name, tool);
     }
+  }
+
+  registerTurn(turnId: string, ctx: McpTurnContext): void {
+    this.turns.set(turnId, ctx);
+  }
+
+  unregisterTurn(turnId: string): void {
+    this.turns.delete(turnId);
   }
 
   start(): { url: string; token: string } {
@@ -61,6 +96,7 @@ export class HostToolServer {
   stop(): void {
     this.server?.stop(true);
     this.server = undefined;
+    this.turns.clear();
   }
 
   private async handleRequest(req: Request): Promise<Response> {
@@ -97,8 +133,11 @@ export class HostToolServer {
       return new Response(null, { status: 202 });
     }
 
+    const turnId = req.headers.get(TURN_HEADER)?.trim();
+    const turnCtx = turnId ? this.turns.get(turnId) : undefined;
+
     try {
-      const result = await this.dispatch(wire);
+      const result = await this.dispatch(wire, turnCtx);
       return Response.json({ jsonrpc: "2.0", id: wire.id, result });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -110,7 +149,12 @@ export class HostToolServer {
     }
   }
 
-  private async dispatch(wire: JsonRpcRequest): Promise<Record<string, unknown>> {
+  private async dispatch(
+    wire: JsonRpcRequest,
+    turnCtx?: McpTurnContext
+  ): Promise<Record<string, unknown>> {
+    const scope: McpTurnScope = turnCtx?.scope ?? "chat";
+
     switch (wire.method) {
       case "initialize":
         return {
@@ -124,24 +168,26 @@ export class HostToolServer {
 
       case "tools/list":
         return {
-          tools: Array.from(this.tools.values()).map((tool) => ({
-            name: tool.name,
-            description: tool.description,
-            inputSchema: tool.inputSchema,
-            annotations: {
-              readOnlyHint: true,
-              destructiveHint: false,
-              openWorldHint: false,
-              ...tool.annotations,
-            },
-          })),
+          tools: Array.from(this.tools.values())
+            .filter((tool) => isToolAllowedForScope(tool, scope))
+            .map((tool) => ({
+              name: tool.name,
+              description: tool.description,
+              inputSchema: tool.inputSchema,
+              annotations: {
+                readOnlyHint: true,
+                destructiveHint: false,
+                openWorldHint: false,
+                ...tool.annotations,
+              },
+            })),
         };
 
       case "tools/call": {
         const name = wire.params?.name;
         const tool = name ? this.tools.get(name) : undefined;
-        if (!tool) {
-          console.warn(`[MCP] unknown tool: ${name ?? "(empty)"}`);
+        if (!tool || !isToolAllowedForScope(tool, scope)) {
+          console.warn(`[MCP] unknown or disallowed tool for scope=${scope}: ${name ?? "(empty)"}`);
           return {
             content: [{ type: "text", text: `Unknown tool: ${name ?? "(empty)"}` }],
             isError: true,
@@ -149,7 +195,7 @@ export class HostToolServer {
         }
         try {
           console.log(`[MCP] tools/call ${name} ${JSON.stringify(wire.params?.arguments ?? {})}`);
-          const text = await tool.handler(wire.params?.arguments ?? {});
+          const text = await tool.handler(wire.params?.arguments ?? {}, turnCtx);
           return { content: [{ type: "text", text }] };
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
