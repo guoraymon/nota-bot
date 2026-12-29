@@ -11,6 +11,34 @@ export function isAbortError(err: unknown): boolean {
   return err instanceof TaskAbortedError || (err instanceof Error && err.name === "AbortError");
 }
 
+export type TaskFailureKind = "max_turns" | "timeout" | "cli_error";
+
+export class TaskExecutionError extends Error {
+  readonly kind: TaskFailureKind;
+  readonly exitCode?: number;
+
+  constructor(kind: TaskFailureKind, message: string, exitCode?: number) {
+    super(message);
+    this.name = "TaskExecutionError";
+    this.kind = kind;
+    this.exitCode = exitCode;
+  }
+}
+
+export function classifyTaskError(err: unknown): { kind: TaskFailureKind; detail: string } {
+  if (err instanceof TaskExecutionError) {
+    return { kind: err.kind, detail: err.message };
+  }
+  const detail = err instanceof Error ? err.message : String(err);
+  if (/reached max turns|max_turns_reached|error_max_turns/i.test(detail)) {
+    return { kind: "max_turns", detail };
+  }
+  if (/timed out/i.test(detail)) {
+    return { kind: "timeout", detail };
+  }
+  return { kind: "cli_error", detail };
+}
+
 export function killProcessTree(proc: Bun.Subprocess): void {
   if (process.platform === "win32" && proc.pid) {
     try {

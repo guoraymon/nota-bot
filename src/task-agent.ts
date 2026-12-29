@@ -1,13 +1,27 @@
 import { randomUUID } from "node:crypto";
-import { isAbortError, type AgentBridge } from "./agent-bridge";
+import { appendFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { join } from "node:path";
+import {
+  classifyTaskError,
+  isAbortError,
+  type AgentBridge,
+  type TaskFailureKind,
+} from "./agent-bridge";
 import type { HostToolServer, McpToolDefinition } from "./mcp/host-tool-server";
 
 interface SessionTaskState {
   active?: {
     taskId: string;
     controller: AbortController;
+    startedAt: number;
   };
   lastTaskSessionId?: string;
+}
+
+export interface TaskAgentControllerOptions {
+  logDir?: string;
+  retentionDays?: number;
+  nowProvider?: () => Date;
 }
 
 export interface TaskAgentController {
@@ -17,12 +31,140 @@ export interface TaskAgentController {
   attachMain(mainAgent: AgentBridge, toolServer: HostToolServer): void;
 }
 
+type TaskAgentLogEvent =
+  | {
+      type: "started";
+      taskId: string;
+      sessionId: string;
+      resumed: boolean;
+      replacedPrevious: boolean;
+      questionPreview: string;
+    }
+  | {
+      type: "completed";
+      taskId: string;
+      sessionId: string;
+      durationMs: number;
+      findingsLength: number;
+    }
+  | {
+      type: "cancelled";
+      taskId: string;
+      sessionId: string;
+      durationMs: number;
+    }
+  | {
+      type: "failed";
+      taskId: string;
+      sessionId: string;
+      durationMs: number;
+      errorKind: TaskFailureKind;
+      error: string;
+    };
+
+function pad2(n: number): string {
+  return String(n).padStart(2, "0");
+}
+
+function pad3(n: number): string {
+  return String(n).padStart(3, "0");
+}
+
+function formatLocalDate(now: Date): string {
+  return `${now.getFullYear()}-${pad2(now.getMonth() + 1)}-${pad2(now.getDate())}`;
+}
+
+function formatLocalTimestamp(now: Date): string {
+  const offsetMin = -now.getTimezoneOffset();
+  const sign = offsetMin >= 0 ? "+" : "-";
+  const absOffset = Math.abs(offsetMin);
+  const offsetStr = `${sign}${pad2(Math.floor(absOffset / 60))}:${pad2(absOffset % 60)}`;
+  return (
+    `${formatLocalDate(now)}T` +
+    `${pad2(now.getHours())}:${pad2(now.getMinutes())}:${pad2(now.getSeconds())}.${pad3(now.getMilliseconds())}` +
+    offsetStr
+  );
+}
+
+const LOG_FILENAME_RE = /^task-agent-(\d{4}-\d{2}-\d{2})\.jsonl$/;
+
+function pruneOldLogs(logDir: string, now: Date, retentionDays: number): void {
+  if (retentionDays <= 0) return;
+  const cutoffMs = Date.UTC(now.getFullYear(), now.getMonth(), now.getDate()) - retentionDays * 86_400_000;
+  try {
+    for (const entry of readdirSync(logDir)) {
+      const match = LOG_FILENAME_RE.exec(entry);
+      if (!match) continue;
+      const [y, m, d] = match[1]!.split("-").map(Number);
+      const fileDayMs = Date.UTC(y!, m! - 1, d!);
+      if (fileDayMs < cutoffMs) {
+        rmSync(join(logDir, entry), { force: true });
+      }
+    }
+  } catch {
+    // ignore cleanup failures
+  }
+}
+
+function createTaskAgentLogger(
+  logDir = "logs",
+  nowProvider: () => Date = () => new Date(),
+  retentionDays = 14
+) {
+  let dirReady = false;
+  let lastPrunedDate: string | undefined;
+
+  return {
+    log(event: TaskAgentLogEvent): void {
+      try {
+        if (!dirReady) {
+          mkdirSync(logDir, { recursive: true });
+          dirReady = true;
+        }
+        const now = nowProvider();
+        const dateKey = formatLocalDate(now);
+        if (lastPrunedDate !== dateKey) {
+          pruneOldLogs(logDir, now, retentionDays);
+          lastPrunedDate = dateKey;
+        }
+        const filePath = join(logDir, `task-agent-${dateKey}.jsonl`);
+        const record = {
+          ts: formatLocalTimestamp(now),
+          ...event,
+        };
+        appendFileSync(filePath, `${JSON.stringify(record)}\n`, "utf8");
+      } catch (err) {
+        console.error("[TaskAgent] failed to write task log:", err);
+      }
+    },
+  };
+}
+
+function formatTaskFailureReply(kind: TaskFailureKind): string {
+  switch (kind) {
+    case "max_turns":
+      return "抱歉，刚才后台查代码时翻找轮次达到上限仍未定位到确切位置（可能涉及未授权的前端/其他仓库代码，或线索范围偏大）。可以补充一下具体模块、仓库或接口名再让我查。";
+    case "timeout":
+      return "抱歉，刚才后台查代码超时了，还没来得及整理完结论。可以缩小一下排查范围或补充关键词后重试。";
+    case "cli_error":
+      return "抱歉，刚才后台查代码时出了点状况，稍后再试一下吧。";
+  }
+}
+
 /**
  * Manages background read-only code assistant tasks delegated from the main chat agent via MCP.
  * Supports cancelling, replacing in-flight queries, and resuming the last completed session.
  */
-export function createTaskAgentController(taskAgent: AgentBridge): TaskAgentController {
+export function createTaskAgentController(
+  taskAgent: AgentBridge,
+  options: TaskAgentControllerOptions = {}
+): TaskAgentController {
   const sessionTasks = new Map<string, SessionTaskState>();
+  const logger = createTaskAgentLogger(
+    options.logDir,
+    options.nowProvider,
+    options.retentionDays
+  );
   let mainAgentRef: AgentBridge | undefined;
   let toolServerRef: HostToolServer | undefined;
 
@@ -31,9 +173,15 @@ export function createTaskAgentController(taskAgent: AgentBridge): TaskAgentCont
     if (!state?.active) {
       return false;
     }
-    const { taskId, controller } = state.active;
+    const { taskId, controller, startedAt } = state.active;
     state.active = undefined;
     controller.abort();
+    logger.log({
+      type: "cancelled",
+      taskId,
+      sessionId,
+      durationMs: Math.max(0, Date.now() - startedAt),
+    });
     console.log(`[TaskAgent] cancelled background task ${taskId} for ${sessionId}`);
     return true;
   };
@@ -81,17 +229,27 @@ export function createTaskAgentController(taskAgent: AgentBridge): TaskAgentCont
         }
 
         const cancelledPrevious = cancel(chatSessionId);
+        const resumed = Boolean(shouldContinue && state.lastTaskSessionId);
         const taskSessionId =
-          shouldContinue && state.lastTaskSessionId
+          resumed && state.lastTaskSessionId
             ? state.lastTaskSessionId
             : `code-assistant-${Date.now()}`;
+        const startedAt = Date.now();
         const controller = new AbortController();
-        const activeEntry = { taskId: taskSessionId, controller };
+        const activeEntry = { taskId: taskSessionId, controller, startedAt };
         state.active = activeEntry;
 
+        logger.log({
+          type: "started",
+          taskId: taskSessionId,
+          sessionId: chatSessionId,
+          resumed,
+          replacedPrevious: cancelledPrevious,
+          questionPreview: question.slice(0, 200),
+        });
         console.log(
           `[TaskAgent] started background task ${taskSessionId} for ${chatSessionId}${
-            shouldContinue && state.lastTaskSessionId ? " (resumed)" : ""
+            resumed ? " (resumed)" : ""
           }${cancelledPrevious ? " (replaced previous)" : ""}`
         );
 
@@ -106,6 +264,13 @@ export function createTaskAgentController(taskAgent: AgentBridge): TaskAgentCont
               return;
             }
             state.lastTaskSessionId = taskSessionId;
+            logger.log({
+              type: "completed",
+              taskId: taskSessionId,
+              sessionId: chatSessionId,
+              durationMs: Math.max(0, Date.now() - startedAt),
+              findingsLength: findings.length,
+            });
 
             if (!turnCtx?.onProgress || !mainAgentRef || !toolServerRef) {
               console.warn(
@@ -145,10 +310,19 @@ export function createTaskAgentController(taskAgent: AgentBridge): TaskAgentCont
             if (isAbortError(err) || controller.signal.aborted) {
               return;
             }
-            console.error(`[TaskAgent] background task ${taskSessionId} failed:`, err);
+            const { kind, detail } = classifyTaskError(err);
+            logger.log({
+              type: "failed",
+              taskId: taskSessionId,
+              sessionId: chatSessionId,
+              durationMs: Math.max(0, Date.now() - startedAt),
+              errorKind: kind,
+              error: detail,
+            });
+            console.error(`[TaskAgent] background task ${taskSessionId} failed (${kind}):`, err);
             if (turnCtx?.onProgress) {
               try {
-                await turnCtx.onProgress("抱歉，刚才后台查代码时出了点状况，稍后再试一下吧。");
+                await turnCtx.onProgress(formatTaskFailureReply(kind));
               } catch (notifyErr) {
                 console.error(`[TaskAgent] failed to notify error for ${taskSessionId}:`, notifyErr);
               }

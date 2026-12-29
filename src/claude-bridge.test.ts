@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from "bun:test";
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { isAbortError } from "./agent-bridge";
+import { isAbortError, TaskExecutionError } from "./agent-bridge";
 import { ClaudeBridge } from "./claude-bridge";
 
 const tempDirs: string[] = [];
@@ -93,5 +93,101 @@ describe("ClaudeBridge AbortSignal", () => {
     const contents = promptFiles.map((f) => readFileSync(join(dir, ".claude", f), "utf8"));
     expect(contents.some((c) => c.includes("Prompt A for main agent"))).toBe(true);
     expect(contents.some((c) => c.includes("Prompt B for review script"))).toBe(true);
+  });
+});
+
+async function writeFakeClaude(dir: string, name: string, scriptBody: string): Promise<string> {
+  const scriptPath = join(dir, `${name}.ts`);
+  await Bun.write(scriptPath, scriptBody);
+  if (process.platform === "win32") {
+    const cmdPath = join(dir, `${name}.cmd`);
+    await Bun.write(cmdPath, `@echo off\r\n"${process.execPath}" "${scriptPath}" %*\r\n`);
+    return cmdPath;
+  }
+  const shPath = join(dir, `${name}.sh`);
+  await Bun.write(shPath, `#!/bin/sh\nexec "${process.execPath}" "${scriptPath}" "$@"\n`);
+  Bun.spawnSync(["chmod", "+x", shPath]);
+  return shPath;
+}
+
+describe("ClaudeBridge TaskExecutionError classification", () => {
+  it("throws max_turns on non-zero exit with reached max turns message and keeps session uninitialized", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-max-turns-nonzero",
+      `process.stderr.write("Error: Reached max turns (30)\\n"); process.exit(1);\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    let caught: unknown;
+    try {
+      await bridge.ask("s-max-1", "find something");
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TaskExecutionError);
+    expect((caught as TaskExecutionError).kind).toBe("max_turns");
+    const sessions = JSON.parse(readFileSync(join(dir, ".claude", "sessions.json"), "utf8"));
+    expect(sessions["s-max-1"].initialized).toBe(false);
+  });
+
+  it("throws max_turns on exit 0 with stdout 'Error: Reached max turns' and keeps session uninitialized", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-max-turns-zero",
+      `process.stdout.write("Error: Reached max turns (30)\\n"); process.exit(0);\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    let caught: unknown;
+    try {
+      await bridge.ask("s-max-2", "find something");
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TaskExecutionError);
+    expect((caught as TaskExecutionError).kind).toBe("max_turns");
+    const sessions = JSON.parse(readFileSync(join(dir, ".claude", "sessions.json"), "utf8"));
+    expect(sessions["s-max-2"].initialized).toBe(false);
+  });
+
+  it("throws timeout when subprocess exceeds timeoutMs", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(dir, "fake-timeout", "await Bun.sleep(10_000);\n");
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 150 });
+
+    let caught: unknown;
+    try {
+      await bridge.ask("s-timeout", "slow query");
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TaskExecutionError);
+    expect((caught as TaskExecutionError).kind).toBe("timeout");
+  });
+
+  it("throws cli_error on generic non-zero exit", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-cli-err",
+      `process.stderr.write("unexpected crash\\n"); process.exit(2);\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    let caught: unknown;
+    try {
+      await bridge.ask("s-err", "bad query");
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(TaskExecutionError);
+    expect((caught as TaskExecutionError).kind).toBe("cli_error");
   });
 });

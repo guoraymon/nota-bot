@@ -1,7 +1,13 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { killProcessTree, TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
+import {
+  killProcessTree,
+  TaskAbortedError,
+  TaskExecutionError,
+  type AgentAskOptions,
+  type AgentBridge,
+} from "./agent-bridge";
 import type { SafetyGuard } from "./safety";
 
 export interface ClaudeBridgeOptions {
@@ -56,6 +62,9 @@ const DEFAULT_DENY_TOOLS = [
   "WebFetch",
   "WebSearch",
 ] as const;
+
+const MAX_TURNS_ERROR_RE = /reached max turns|max_turns_reached|error_max_turns/i;
+const MAX_TURNS_STDOUT_RE = /^Error:\s*Reached max turns\b/i;
 
 export class ClaudeBridge implements AgentBridge {
   private readonly bin: string;
@@ -365,13 +374,19 @@ export class ClaudeBridge implements AgentBridge {
       }
 
       if (timedOut) {
-        throw new Error(`claude CLI timed out after ${this.timeoutMs}ms`);
+        throw new TaskExecutionError("timeout", `claude CLI timed out after ${this.timeoutMs}ms`);
       }
 
+      const trimmedStdout = stdout.trim();
       if (exitCode !== 0) {
-        const parts = [stdout.trim(), stderr.trim()].filter(Boolean);
+        const parts = [trimmedStdout, stderr.trim()].filter(Boolean);
         const detail = parts.join("\n") || `exit code ${exitCode}`;
-        throw new Error(`claude CLI failed (${exitCode}): ${detail}`);
+        const kind = MAX_TURNS_ERROR_RE.test(detail) ? "max_turns" : "cli_error";
+        throw new TaskExecutionError(kind, `claude CLI failed (${exitCode}): ${detail}`, exitCode);
+      }
+
+      if (MAX_TURNS_STDOUT_RE.test(trimmedStdout)) {
+        throw new TaskExecutionError("max_turns", `claude CLI reached max turns: ${trimmedStdout}`, 0);
       }
 
       if (!options.ephemeral && !options.bare && !entry.initialized) {
@@ -379,7 +394,7 @@ export class ClaudeBridge implements AgentBridge {
         this.saveSessions();
       }
 
-      const reply = stdout.trim() || "(空回复)";
+      const reply = trimmedStdout || "(空回复)";
       if (options.bare) {
         return reply;
       }
