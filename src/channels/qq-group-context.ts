@@ -6,8 +6,14 @@ export interface GroupHistoryEntry {
   readonly senderId: string;
   readonly senderName: string;
   readonly text: string;
+  readonly imageUrls?: readonly string[];
   readonly timestamp: number;
   readonly isBot?: boolean;
+}
+
+export interface UnreadGroupContext {
+  readonly context?: string;
+  readonly imageUrls: string[];
 }
 
 export interface GroupContextBufferOptions {
@@ -26,6 +32,7 @@ export interface RecordGroupMessageInput {
   senderId: string;
   senderName: string;
   text: string;
+  imageUrls?: readonly string[];
   timestamp?: number;
   isBot?: boolean;
 }
@@ -86,12 +93,23 @@ export class GroupContextBuffer {
     const existing = bucket.entries.find((e) => e.messageId === input.messageId);
     if (existing) return existing;
 
+    const uniqueImageUrls: string[] = [];
+    if (input.imageUrls && input.imageUrls.length > 0) {
+      for (const rawUrl of input.imageUrls) {
+        const trimmedUrl = rawUrl.trim();
+        if (trimmedUrl && !uniqueImageUrls.includes(trimmedUrl)) {
+          uniqueImageUrls.push(trimmedUrl);
+        }
+      }
+    }
+
     const entry: GroupHistoryEntry = {
       seq: ++bucket.nextSeq,
       messageId: input.messageId,
       senderId: input.senderId,
       senderName: input.senderName.trim() || input.senderId.slice(0, 8),
       text: normalizeEntryText(trimmedRaw, this.maxEntryChars),
+      imageUrls: uniqueImageUrls.length > 0 ? uniqueImageUrls : undefined,
       timestamp: input.timestamp ?? Date.now(),
       isBot: input.isBot ? true : undefined,
     };
@@ -124,15 +142,15 @@ export class GroupContextBuffer {
   }
 
   /**
-   * Consume unread non-bot messages since the last injection cursor.
+   * Consume unread non-bot messages and their buffered image URLs since the last injection cursor.
    * Always advances the cursor to `nextSeq` so messages are injected at most once.
    */
-  consumeUnreadContext(
+  consumeUnread(
     groupKey: string,
     excludeMessageIds?: ReadonlySet<string>
-  ): string | undefined {
+  ): UnreadGroupContext {
     const bucket = this.groups.get(groupKey);
-    if (!bucket) return undefined;
+    if (!bucket) return { imageUrls: [] };
 
     const unread = bucket.entries.filter(
       (e) =>
@@ -142,10 +160,11 @@ export class GroupContextBuffer {
     );
     bucket.lastInjectedSeq = bucket.nextSeq;
 
-    if (unread.length === 0) return undefined;
+    if (unread.length === 0) return { imageUrls: [] };
 
     const slice = unread.slice(-this.maxInjectEntries);
     const lines: string[] = [];
+    const keptEntries: GroupHistoryEntry[] = [];
     let usedChars = CONTEXT_HEADER.length;
 
     // Walk newest -> oldest to keep the most recent messages when hitting maxBlockChars.
@@ -156,10 +175,35 @@ export class GroupContextBuffer {
         break;
       }
       lines.unshift(line);
+      keptEntries.unshift(e);
       usedChars += 1 + line.length;
     }
 
-    return lines.length > 0 ? `${CONTEXT_HEADER}\n${lines.join("\n")}` : undefined;
+    const imageUrls: string[] = [];
+    for (const entry of keptEntries) {
+      if (!entry.imageUrls) continue;
+      for (const url of entry.imageUrls) {
+        if (!imageUrls.includes(url)) {
+          imageUrls.push(url);
+        }
+      }
+    }
+
+    return {
+      context: lines.length > 0 ? `${CONTEXT_HEADER}\n${lines.join("\n")}` : undefined,
+      imageUrls,
+    };
+  }
+
+  /**
+   * Consume unread non-bot messages since the last injection cursor.
+   * Always advances the cursor to `nextSeq` so messages are injected at most once.
+   */
+  consumeUnreadContext(
+    groupKey: string,
+    excludeMessageIds?: ReadonlySet<string>
+  ): string | undefined {
+    return this.consumeUnread(groupKey, excludeMessageIds).context;
   }
 
   getRecentForJudge(groupKey: string, limit = 15): readonly GroupHistoryEntry[] {

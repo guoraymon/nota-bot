@@ -97,4 +97,49 @@ describe("GroupContextBuffer", () => {
     expect(buf.consumeUnreadContext("g1")).toBeUndefined();
     expect(buf.getRecentForJudge("g1", 10)).toEqual([]);
   });
+
+  test("consumeUnread collects deduplicated imageUrls in order and drops images from truncated entries", () => {
+    const buf = new GroupContextBuffer({ maxBlockChars: 130 });
+
+    buf.record("g1", {
+      messageId: "m1",
+      senderId: "u1",
+      senderName: "Alice",
+      text: "这是一条较长的旧消息，用来确保会被 maxBlockChars 截断掉 [图片]",
+      imageUrls: ["https://cdn.example.com/old.png"],
+    });
+    buf.record("g1", {
+      messageId: "m2",
+      senderId: "u2",
+      senderName: "Bob",
+      text: "新图1 [图片]",
+      imageUrls: ["https://cdn.example.com/1.png", "https://cdn.example.com/1.png", "  "],
+    });
+    buf.record("g1", {
+      messageId: "m3",
+      senderId: "u1",
+      senderName: "Alice",
+      text: "新图2 [图片]",
+      imageUrls: ["https://cdn.example.com/1.png", "https://cdn.example.com/2.png"],
+    });
+    buf.record("g1", {
+      messageId: "m4",
+      senderId: "u1",
+      senderName: "Alice",
+      text: "当前批次 [图片]",
+      imageUrls: ["https://cdn.example.com/current.png"],
+    });
+
+    const unread = buf.consumeUnread("g1", new Set(["m4"]));
+    expect(unread.context).toContain("Bob: 新图1 [图片]");
+    expect(unread.context).toContain("Alice: 新图2 [图片]");
+    expect(unread.context).not.toContain("Alice: 这是一条较长的旧消息");
+    expect(unread.context).not.toContain("当前批次");
+    expect(unread.imageUrls).toEqual([
+      "https://cdn.example.com/1.png",
+      "https://cdn.example.com/2.png",
+    ]);
+
+    expect(buf.consumeUnread("g1")).toEqual({ context: undefined, imageUrls: [] });
+  });
 });

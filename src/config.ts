@@ -13,6 +13,7 @@ export interface ChannelConfig {
   enabled: boolean;
   name?: string;
   persona?: string;
+  triggerNames?: string[];
 }
 
 export interface AdminConfig {
@@ -76,6 +77,7 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
       enabled: Boolean(item.enabled),
       name: item.name,
       persona: item.persona,
+      triggerNames: normalizeStringList(item.triggerNames),
     };
   });
 

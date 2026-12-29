@@ -67,9 +67,8 @@ export type QQLogEvent =
       type: "interject_decision";
       label: string;
       groupKey: string;
-      action: "skip_prefilter" | "pause" | "skip_judge" | "discard_stale" | "interject" | "judge_error";
+      action: "trigger_name" | "trigger_followup" | "skip" | "skip_model" | "pause";
       reason: string;
-      verdict?: unknown;
     }
   | {
       type: "gateway_event";

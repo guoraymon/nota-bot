@@ -210,6 +210,71 @@ function buildQuoteInfo(
   };
 }
 
+export function stripQQBotMentions(
+  content: string,
+  mentions?: QQBotInboundMessage["mentions"],
+  botAppId?: string
+): string {
+  const selfIds = new Set<string>();
+  const trimmedAppId = botAppId?.trim();
+  if (trimmedAppId) {
+    selfIds.add(trimmedAppId);
+  }
+  if (Array.isArray(mentions)) {
+    for (const m of mentions) {
+      if (!m || m.is_you !== true) continue;
+      const record = m as Record<string, unknown>;
+      for (const candidate of [m.id, m.member_openid, m.user_openid, record.bot_openid]) {
+        if (typeof candidate === "string") {
+          const trimmed = candidate.trim();
+          if (trimmed) {
+            selfIds.add(trimmed);
+          }
+        }
+      }
+    }
+  }
+
+  let result = content;
+  for (const id of selfIds) {
+    const escaped = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    result = result.replace(new RegExp(`<@!?${escaped}>\\s*`, "g"), "");
+  }
+  return result.trim();
+}
+
+export function mergeQQImageUrls(
+  backgroundUrls: readonly string[],
+  currentUrls: readonly string[],
+  maxCount = MAX_QQ_IMAGES_PER_BATCH
+): string[] {
+  const limit = Math.max(0, maxCount);
+  if (limit === 0) return [];
+
+  const keptCurrent: string[] = [];
+  const currentSet = new Set<string>();
+  for (const url of currentUrls) {
+    if (!url || currentSet.has(url)) continue;
+    currentSet.add(url);
+    keptCurrent.push(url);
+    if (keptCurrent.length >= limit) {
+      return keptCurrent;
+    }
+  }
+
+  const remaining = limit - keptCurrent.length;
+  const uniqueBackground: string[] = [];
+  const bgSet = new Set<string>();
+  for (const url of backgroundUrls) {
+    if (!url || currentSet.has(url) || bgSet.has(url)) continue;
+    bgSet.add(url);
+    uniqueBackground.push(url);
+  }
+
+  const keptBackground = remaining > 0 ? uniqueBackground.slice(-remaining) : [];
+  return [...keptBackground, ...keptCurrent];
+}
+
 export function extractQQInput(params: {
   msg: Pick<
     QQBotInboundMessage,
@@ -219,7 +284,7 @@ export function extractQQInput(params: {
   refEntry?: RefEntry;
 }): ExtractedQQInput {
   const { msg, quote, refEntry } = params;
-  const rawText = (msg.content ?? "").trim();
+  const rawText = stripQQBotMentions(msg.content ?? "", msg.mentions);
   const isCommand = QQ_ALL_COMMANDS.has(rawText);
 
   const currentAtts = summarizeAttachments(msg.attachments, {

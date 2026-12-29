@@ -330,6 +330,10 @@ for (const [idx, channel] of enabledChannels.entries()) {
   }
 
   if (channel.type === "qq") {
+    const personaAliases = (channelPersona ?? defaultPersona)?.aliases ?? [];
+    const triggerNames = Array.from(
+      new Set([...(channel.triggerNames ?? []), ...personaAliases])
+    );
     const qq = await startQQChannel({
       channel,
       label,
@@ -337,6 +341,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
       systemPromptFile,
       stickers,
       ownerIds: config.owners?.qq,
+      triggerNames,
     });
     deliveryRegistry.register("qq", label, {
       send: (target, content) =>

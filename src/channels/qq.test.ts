@@ -21,7 +21,9 @@ import {
   MAX_QQ_IMAGES_PER_BATCH,
   extractQQInput,
   mergeQQBatch,
+  mergeQQImageUrls,
   resolveQQRawContent,
+  stripQQBotMentions,
 } from "./qq-parser";
 
 describe("QQ session and prompt helpers", () => {
@@ -341,6 +343,91 @@ describe("extractQQInput & batch helpers", () => {
     expect(merged.rawContent).toBe("帮我看下");
     expect(merged.imageUrls).toHaveLength(MAX_QQ_IMAGES_PER_BATCH);
     expect(merged.latest).toEqual({ id: 2 });
+  });
+
+  test("stripQQBotMentions removes self openid/appId mentions while keeping other mentions", () => {
+    const cleaned = stripQQBotMentions(
+      "<@781E2AB52545388EEA7AE2F7C1F95502> <@!MEM_SELF> <@USER_SELF> <@1906840069> 你看 <@OTHER_OPENID> 说的对吗",
+      [
+        { is_you: true, id: "781E2AB52545388EEA7AE2F7C1F95502", member_openid: "MEM_SELF", user_openid: "USER_SELF" },
+        { is_you: false, id: "OTHER_OPENID", scope: "single" },
+        { scope: "all" },
+      ],
+      "1906840069"
+    );
+    expect(cleaned).toBe("你看 <@OTHER_OPENID> 说的对吗");
+  });
+
+  test("extractQQInput strips bot_openid mention for commands and bare mentions in GROUP_MESSAGE_CREATE", () => {
+    const botMention = [{ is_you: true, id: "781E2AB52545388EEA7AE2F7C1F95502", scope: "single" as const }];
+
+    const cmdNew = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "<@781E2AB52545388EEA7AE2F7C1F95502> /new",
+        mentions: botMention,
+        attachments: [{ content_type: "image/png", url: "https://cdn.example.com/ignored.png" }],
+      },
+    });
+    expect(cmdNew.text).toBe("/new");
+    expect(cmdNew.combinedText).toBe("/new");
+    expect(cmdNew.imageUrls).toEqual([]);
+
+    const cmdId = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "<@!781E2AB52545388EEA7AE2F7C1F95502> /id",
+        mentions: botMention,
+      },
+    });
+    expect(cmdId.combinedText).toBe("/id");
+
+    const bare = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "<@781E2AB52545388EEA7AE2F7C1F95502>  ",
+        mentions: botMention,
+      },
+    });
+    expect(bare.text).toBe("");
+    expect(bare.isMediaOnly).toBe(true);
+    expect(resolveQQRawContent(bare)).toBe(DEFAULT_QQ_BARE_MENTION_PROMPT);
+  });
+
+  test("mergeQQImageUrls orders background before current, deduplicates, and caps with current priority", () => {
+    expect(
+      mergeQQImageUrls(
+        ["https://x/bg1.png", "https://x/shared.png", "https://x/bg2.png"],
+        ["https://x/shared.png", "https://x/cur1.png"]
+      )
+    ).toEqual([
+      "https://x/bg1.png",
+      "https://x/bg2.png",
+      "https://x/shared.png",
+      "https://x/cur1.png",
+    ]);
+
+    expect(
+      mergeQQImageUrls(
+        ["https://x/bg1.png", "https://x/bg2.png", "https://x/bg3.png", "https://x/bg4.png"],
+        ["https://x/cur1.png", "https://x/cur2.png", "https://x/cur3.png"],
+        5
+      )
+    ).toEqual([
+      "https://x/bg3.png",
+      "https://x/bg4.png",
+      "https://x/cur1.png",
+      "https://x/cur2.png",
+      "https://x/cur3.png",
+    ]);
+
+    expect(
+      mergeQQImageUrls(
+        ["https://x/bg1.png"],
+        ["https://x/c1.png", "https://x/c2.png", "https://x/c3.png"],
+        2
+      )
+    ).toEqual(["https://x/c1.png", "https://x/c2.png"]);
   });
 });
 

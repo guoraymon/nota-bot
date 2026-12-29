@@ -1,256 +1,192 @@
 import { describe, expect, test } from "bun:test";
-import type { GroupHistoryEntry } from "./qq-group-context";
 import {
-  GroupInterjector,
+  GroupConversationGate,
   isPausePhrase,
-  parseInterjectVerdict,
-  type InterjectCandidate,
+  matchesTriggerName,
+  type GroupMessageSignal,
 } from "./qq-interjector";
 
-function makeCandidate(
-  overrides: Partial<InterjectCandidate<{ id: string }>> = {}
-): InterjectCandidate<{ id: string }> {
-  const seq = overrides.seq ?? 1;
+function makeSignal(overrides: Partial<GroupMessageSignal> = {}): GroupMessageSignal {
   return {
-    seq,
-    messageId: `m${seq}`,
     senderId: "u1",
-    senderName: "Alice",
-    text: "有人知道怎么配置定时任务吗",
+    text: "你好呀",
     isMediaOnly: false,
     isReplyToOther: false,
     hasMentionOthers: false,
     hasMentionEveryone: false,
-    timestamp: 100_000,
-    meta: { id: `m${seq}` },
+    isCommand: false,
     ...overrides,
   };
 }
 
-describe("parseInterjectVerdict", () => {
-  test("parses valid and fenced JSON verdicts", () => {
-    const plain = parseInterjectVerdict(
-      '{"respond":true,"target":1,"category":"useful","score":0.82,"reason":"公开求助"}',
-      2,
-      0.65
-    );
-    expect(plain.respond).toBe(true);
-    expect(plain.targetIndex).toBe(1);
-    expect(plain.category).toBe("useful");
-
-    const fenced = parseInterjectVerdict(
-      '```json\n{"respond":true,"target":2,"category":"chat","score":0.7,"reason":"公共话题"}\n```',
-      2,
-      0.65
-    );
-    expect(fenced.respond).toBe(true);
-    expect(fenced.targetIndex).toBe(2);
-  });
-
-  test("forces respond=false on veto, unknown category, low score, bad index, or invalid JSON", () => {
-    expect(
-      parseInterjectVerdict(
-        '{"respond":true,"target":1,"category":"others_talking","score":0.95,"reason":"x"}',
-        2
-      ).respond
-    ).toBe(false);
-    expect(
-      parseInterjectVerdict(
-        '{"respond":true,"target":1,"category":"custom_unknown","score":0.95,"reason":"x"}',
-        2
-      ).respond
-    ).toBe(false);
-    expect(
-      parseInterjectVerdict(
-        '{"respond":true,"target":1,"category":"chat","score":0.5,"reason":"low"}',
-        2,
-        0.65
-      ).respond
-    ).toBe(false);
-    expect(
-      parseInterjectVerdict(
-        '{"respond":true,"target":3,"category":"useful","score":0.9,"reason":"oob"}',
-        2
-      ).respond
-    ).toBe(false);
-    expect(parseInterjectVerdict("not json at all", 2).respond).toBe(false);
+describe("matchesTriggerName", () => {
+  test("matches case-insensitively and ignores short or blank aliases", () => {
+    expect(matchesTriggerName("小怜帮我看一下", ["小怜", "a", "  "])).toBe("小怜");
+    expect(matchesTriggerName("hey NOVA can you check", ["nova"])).toBe("nova");
+    expect(matchesTriggerName("a test message", ["a"])).toBeUndefined();
+    expect(matchesTriggerName("普通群聊", ["小怜"])).toBeUndefined();
   });
 });
 
-describe("GroupInterjector", () => {
-  test("applies zero-cost hard pre-filters before judging", async () => {
-    let judgeCalls = 0;
-    const decisions: string[] = [];
-    const interjector = new GroupInterjector<{ id: string }>({
-      judge: async () => {
-        judgeCalls++;
-        return '{"respond":false,"target":null,"category":"no_value","score":0.1,"reason":"no"}';
-      },
-      getRecentHistory: () => [],
-      getLatestSeq: () => 1,
-      onInterject: async () => true,
-      onDecision: (info) => decisions.push(`${info.action}:${info.reason}`),
-      minTextLength: 4,
+describe("GroupConversationGate", () => {
+  test("triggers by name unless mentioning others, @all, replying to others, or running a command", () => {
+    const gate = new GroupConversationGate({
+      triggerNames: ["小怜", "冯小怜"],
+      now: () => 1_000,
     });
 
-    interjector.observe("g1", makeCandidate({ seq: 1, text: "哈哈" }));
-    interjector.observe("g1", makeCandidate({ seq: 2, isMediaOnly: true }));
-    interjector.observe("g1", makeCandidate({ seq: 3, hasMentionOthers: true }));
-    interjector.observe("g1", makeCandidate({ seq: 4, hasMentionEveryone: true }));
-    interjector.observe("g1", makeCandidate({ seq: 5, isReplyToOther: true }));
-
-    expect(judgeCalls).toBe(0);
-    expect(decisions).toEqual([
-      "skip_prefilter:too_short",
-      "skip_prefilter:media_only",
-      "skip_prefilter:mention_others",
-      "skip_prefilter:mention_everyone",
-      "skip_prefilter:reply_to_other",
-    ]);
-    interjector.stop();
-  });
-
-  test("batches messages on idle window and triggers interjection once", async () => {
-    const seenPrompts: string[] = [];
-    const interjected: string[] = [];
-    const now = 100_000;
-
-    const interjector = new GroupInterjector<{ id: string }>({
-      now: () => now,
-      idleMs: 25,
-      maxWaitMs: 200,
-      cooldownMs: 45_000,
-      judge: async (_g, prompt) => {
-        seenPrompts.push(prompt);
-        return '{"respond":true,"target":2,"category":"useful","score":0.85,"reason":"公开提问"}';
-      },
-      getRecentHistory: () => [],
-      getLatestSeq: () => 2,
-      onInterject: async (_g, candidate) => {
-        interjected.push(candidate.messageId);
-        return true;
-      },
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "小怜在吗" }))).toEqual({
+      action: "trigger_name",
+      matchedName: "小怜",
+      reason: "matched_name:小怜",
     });
 
-    interjector.observe("g1", makeCandidate({ seq: 1, text: "大家晚上好呀", timestamp: now }));
-    interjector.observe(
-      "g1",
-      makeCandidate({ seq: 2, text: "请问谁会配 webhook", timestamp: now })
-    );
-
-    await Bun.sleep(60);
-    expect(seenPrompts).toHaveLength(1);
-    expect(seenPrompts[0]).toContain("[1] Alice: 大家晚上好呀");
-    expect(seenPrompts[0]).toContain("[2] Alice: 请问谁会配 webhook");
-    expect(interjected).toEqual(["m2"]);
-    interjector.stop();
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ text: "小怜", hasMentionOthers: true }))
+    ).toEqual({ action: "skip", reason: "mention_others" });
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ text: "小怜", hasMentionEveryone: true }))
+    ).toEqual({ action: "skip", reason: "mention_everyone" });
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ text: "小怜", isReplyToOther: true }))
+    ).toEqual({ action: "skip", reason: "reply_to_other" });
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ text: "/new 小怜", isCommand: true }))
+    ).toEqual({ action: "skip", reason: "command_requires_mention" });
   });
 
-  test("enforces cooldown, maxConsecutive, auto-reset, pause phrase, and explicit trigger reset", async () => {
-    let clock = 100_000;
-    let latestSeq = 0;
-    const recent: GroupHistoryEntry[] = [];
-    const interjected: string[] = [];
-    const decisions: string[] = [];
-
-    const observe = (c: InterjectCandidate<{ id: string }>) => {
-      latestSeq = Math.max(latestSeq, c.seq);
-      interjector.observe("g1", c);
-    };
-
-    const interjector = new GroupInterjector<{ id: string }>({
+  test("supports active follow-up window for same speaker, touch, cap, and expiry", () => {
+    let clock = 10_000;
+    const gate = new GroupConversationGate({
+      windowMs: 60_000,
+      maxConsecutiveFollowups: 2,
       now: () => clock,
-      idleMs: 1000,
-      cooldownMs: 10_000,
-      maxConsecutive: 2,
-      consecutiveResetMs: 60_000,
-      pauseDurationMs: 120_000,
-      judge: async () =>
-        '{"respond":true,"target":1,"category":"useful","score":0.9,"reason":"ok"}',
-      getRecentHistory: () => recent,
-      getLatestSeq: () => latestSeq,
-      onInterject: async (_g, candidate) => {
-        interjected.push(candidate.messageId);
-        recent.push({
-          seq: candidate.seq,
-          messageId: `bot-${candidate.seq}`,
-          senderId: "bot",
-          senderName: "你",
-          text: "reply",
-          timestamp: clock,
-          isBot: true,
-        });
-        return true;
-      },
-      onDecision: (info) => decisions.push(`${info.action}:${info.reason}`),
     });
 
-    // 1st interject succeeds
-    observe(makeCandidate({ seq: 1, timestamp: clock }));
-    await interjector.evaluateGroup("g1");
-    expect(interjected).toEqual(["m1"]);
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "有人吗" }))).toEqual({
+      action: "skip",
+      reason: "no_active_window",
+    });
 
-    // Within cooldown -> skipped
+    // Explicit trigger opens window
+    gate.activate("g1", "u1", false);
+
+    // Media-only message from active speaker does not consume followup or close window
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "", isMediaOnly: true }))).toEqual({
+      action: "skip",
+      reason: "media_only",
+    });
+
+    // 1st follow-up
+    clock += 20_000;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "以后叫他徐哥~" }))).toEqual({
+      action: "trigger_followup",
+      reason: "active_window",
+    });
+    gate.activate("g1", "u1", true);
+
+    // touch extends expiry without incrementing consecutiveFollowups
+    clock += 50_000;
+    gate.touch("g1", "u1");
+    clock += 50_000;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "记好了没" }))).toEqual({
+      action: "trigger_followup",
+      reason: "active_window",
+    });
+    gate.activate("g1", "u1", true);
+
+    // maxConsecutiveFollowups=2 reached
     clock += 5_000;
-    observe(makeCandidate({ seq: 2, timestamp: clock }));
-    expect(decisions[decisions.length - 1]).toBe("skip_prefilter:cooldown");
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还有一句" }))).toEqual({
+      action: "skip",
+      reason: "max_consecutive_followups",
+    });
 
-    // After cooldown -> 2nd interject succeeds
-    clock += 10_000;
-    observe(makeCandidate({ seq: 3, timestamp: clock }));
-    await interjector.evaluateGroup("g1");
-    expect(interjected).toEqual(["m1", "m3"]);
-
-    // maxConsecutive=2 reached -> skipped
-    clock += 15_000;
-    observe(makeCandidate({ seq: 4, timestamp: clock }));
-    expect(decisions[decisions.length - 1]).toBe("skip_prefilter:max_consecutive");
-
-    // Pause phrase pauses group because bot spoke recently
-    expect(isPausePhrase("你先别说话了")).toBe(true);
-    observe(makeCandidate({ seq: 5, text: "你先别说话了", timestamp: clock }));
-    expect(decisions[decisions.length - 1]).toBe("pause:pause_phrase");
-
-    // Still paused even after consecutiveResetMs
-    clock += 70_000;
-    observe(makeCandidate({ seq: 6, timestamp: clock }));
-    expect(decisions[decisions.length - 1]).toBe("skip_prefilter:paused");
-
-    // Explicit trigger clears pause and consecutive count
-    interjector.onExplicitTrigger("g1");
-    observe(makeCandidate({ seq: 7, timestamp: clock }));
-    await interjector.evaluateGroup("g1");
-    expect(interjected).toEqual(["m1", "m3", "m7"]);
-
-    interjector.stop();
+    // Expiry closes window
+    gate.activate("g1", "u1", false);
+    clock += 60_001;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还在吗" }))).toEqual({
+      action: "skip",
+      reason: "no_active_window",
+    });
   });
 
-  test("discards stale interjection when conversation has moved on", async () => {
-    let latestSeq = 1;
-    const decisions: string[] = [];
-    const interjected: string[] = [];
-
-    const interjector = new GroupInterjector<{ id: string }>({
-      now: () => 100_000,
-      maxStaleMessages: 3,
-      judge: async () => {
-        latestSeq = 10; // conversation burst while judge was running
-        return '{"respond":true,"target":1,"category":"useful","score":0.9,"reason":"ok"}';
-      },
-      getRecentHistory: () => [],
-      getLatestSeq: () => latestSeq,
-      onInterject: async (_g, c) => {
-        interjected.push(c.messageId);
-        return true;
-      },
-      onDecision: (info) => decisions.push(info.action),
+  test("closes active window after maxOtherMessagesInWindow from other speakers", () => {
+    const gate = new GroupConversationGate({
+      windowMs: 60_000,
+      maxOtherMessagesInWindow: 2,
+      now: () => 10_000,
     });
 
-    interjector.observe("g1", makeCandidate({ seq: 1, timestamp: 100_000 }));
-    await interjector.evaluateGroup("g1");
+    gate.activate("g1", "u1", false);
 
-    expect(interjected).toEqual([]);
-    expect(decisions).toEqual(["discard_stale"]);
-    interjector.stop();
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "我也看到了" }))
+    ).toEqual({ action: "skip", reason: "different_speaker" });
+
+    // Still open after 1 other message
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "补充一句" }))
+    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+
+    // 2nd other message closes the window
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "对对对", hasMentionOthers: true }))
+    ).toEqual({ action: "skip", reason: "mention_others" });
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u3", text: "哈哈确实" }))
+    ).toEqual({ action: "skip", reason: "no_active_window" });
+
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "我再说一句" }))
+    ).toEqual({ action: "skip", reason: "no_active_window" });
+  });
+
+  test("handles pause phrases, re-engagement by name, clear, and reset", () => {
+    let clock = 10_000;
+    const gate = new GroupConversationGate({
+      triggerNames: ["小怜"],
+      windowMs: 60_000,
+      pauseDurationMs: 120_000,
+      now: () => clock,
+    });
+
+    expect(isPausePhrase("先别说话")).toBe(true);
+    gate.activate("g1", "u1", false);
+
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "先别说话" }))).toEqual({
+      action: "pause",
+      reason: "pause_phrase",
+    });
+
+    // Follow-up stays paused
+    clock += 10_000;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "继续聊" }))).toEqual({
+      action: "skip",
+      reason: "paused",
+    });
+
+    // Calling by name clears pause and wakes bot back up
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "小怜过来" }))).toEqual({
+      action: "trigger_name",
+      matchedName: "小怜",
+      reason: "matched_name:小怜",
+    });
+
+    // clear drops active window only
+    gate.activate("g1", "u1", false);
+    gate.clear("g1");
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "补充" }))).toEqual({
+      action: "skip",
+      reason: "no_active_window",
+    });
+
+    // reset clears pause & active state
+    gate.activate("g1", "u1", false);
+    gate.reset("g1");
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "补充" }))).toEqual({
+      action: "skip",
+      reason: "no_active_window",
+    });
   });
 });

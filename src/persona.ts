@@ -5,6 +5,51 @@ const DEFAULT_PERSONA_DIR = "personas";
 export interface LoadedPersona {
   name: string;
   filePath: string;
+  aliases: string[];
+}
+
+function cleanAliasCandidate(raw: string): string {
+  const withoutStars = raw.replace(/\*\*/g, "").trim();
+  const firstClause = withoutStars.split(/[,，。；;（(]/)[0] ?? "";
+  return firstClause.replace(/^["'「『]+|["'」』]+$/g, "").trim();
+}
+
+/**
+ * Extract persona trigger aliases from markdown metadata (heading, 姓名 bullet, 自称「...」).
+ */
+export function extractPersonaAliases(markdown: string): string[] {
+  const candidates: string[] = [];
+
+  const headingMatch = markdown.match(/^#\s*角色人设\s*[：:]\s*(.+)$/m);
+  if (headingMatch?.[1]) {
+    candidates.push(headingMatch[1]);
+  }
+
+  const nameMatch = markdown.match(/^-\s*(?:\*\*)?姓名(?:\*\*)?\s*[：:]\s*(.+)$/m);
+  if (nameMatch?.[1]) {
+    candidates.push(nameMatch[1]);
+  }
+
+  for (const match of markdown.matchAll(/自称\s*[「『"']([^」』"'\r\n]+)[」』"']/g)) {
+    if (match[1]) {
+      candidates.push(match[1]);
+    }
+  }
+
+  const result: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of candidates) {
+    const cleaned = cleanAliasCandidate(raw);
+    if (cleaned.length < 2 || cleaned.length > 16 || cleaned.includes("示例")) {
+      continue;
+    }
+    const key = cleaned.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      result.push(cleaned);
+    }
+  }
+  return result;
 }
 
 /**
@@ -22,8 +67,10 @@ export async function resolvePersona(nameOrPath: string): Promise<LoadedPersona>
     throw new Error(`Persona file not found: ${filePath}`);
   }
 
+  const content = await file.text();
   return {
     name: nameOrPath,
     filePath,
+    aliases: extractPersonaAliases(content),
   };
 }
