@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { TaskAbortedError, TaskExecutionError, type AgentBridge } from "./agent-bridge";
@@ -255,5 +255,91 @@ describe("createTaskAgentController", () => {
     const records = readJsonl(logDir);
     expect(records[2]?.requestedContinue).toBe(true);
     expect(records[2]?.resumed).toBe(true);
+  });
+
+  it("stages images before source deletion and cleans them up after completion", async () => {
+    const logDir = makeTempDir();
+    const srcDir = makeTempDir();
+    const mediaDir = makeTempDir();
+    const srcImage = join(srcDir, "screenshot.png");
+    const payload = Buffer.from("fake-png-bytes");
+    writeFileSync(srcImage, payload);
+
+    let receivedImages: string[] | undefined;
+    let resolveTask!: (value: string) => void;
+    const stubAgent: AgentBridge = {
+      ask: (_taskId, _prompt, opts) => {
+        receivedImages = opts?.images;
+        return new Promise<string>((resolve) => {
+          resolveTask = resolve;
+        });
+      },
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir, mediaDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+
+    await askTool.handler(
+      { question: "inspect screenshot" },
+      { turnId: "t9", scope: "chat", sessionId: "qq-group-img", images: [srcImage] }
+    );
+
+    // Simulate channel finally-block deleting original temp image immediately after main turn finishes.
+    rmSync(srcImage, { force: true });
+    expect(existsSync(srcImage)).toBe(false);
+
+    expect(receivedImages).toHaveLength(1);
+    const stagedPath = receivedImages![0]!;
+    expect(stagedPath.startsWith(mediaDir)).toBe(true);
+    expect(existsSync(stagedPath)).toBe(true);
+    expect(readFileSync(stagedPath)).toEqual(payload);
+
+    resolveTask("done");
+    await waitFor(() => readJsonl(logDir).length === 2);
+    await waitFor(() => !existsSync(stagedPath));
+
+    const records = readJsonl(logDir);
+    expect(records[0]?.imageCount).toBe(1);
+  });
+
+  it("cleans up staged images when a task is cancelled or fails", async () => {
+    const logDir = makeTempDir();
+    const srcDir = makeTempDir();
+    const mediaDir = makeTempDir();
+    const srcImage = join(srcDir, "cancel.jpg");
+    writeFileSync(srcImage, "jpg-data");
+
+    const seen: string[] = [];
+    let callIdx = 0;
+    const stubAgent: AgentBridge = {
+      ask: (_taskId, _prompt, opts) => {
+        seen.push(...(opts?.images ?? []));
+        if (callIdx++ === 0) {
+          return new Promise((_resolve, reject) => {
+            opts?.signal?.addEventListener("abort", () => reject(new TaskAbortedError()), {
+              once: true,
+            });
+          });
+        }
+        return Promise.reject(new Error("boom"));
+      },
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir, mediaDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+
+    await askTool.handler(
+      { question: "will cancel" },
+      { turnId: "t10", scope: "chat", sessionId: "qq-group-img-clean", images: [srcImage] }
+    );
+    expect(seen).toHaveLength(1);
+    expect(existsSync(seen[0]!)).toBe(true);
+    expect(controller.cancel("qq-group-img-clean")).toBe(true);
+    await waitFor(() => !existsSync(seen[0]!));
+
+    await askTool.handler(
+      { question: "will fail" },
+      { turnId: "t11", scope: "chat", sessionId: "qq-group-img-clean", images: [srcImage] }
+    );
+    expect(seen).toHaveLength(2);
+    await waitFor(() => !existsSync(seen[1]!));
   });
 });

@@ -141,6 +141,7 @@ function wrapPiWithTools(
         sessionId,
         systemPromptFile: options?.systemPromptFile,
         onProgress: options?.onProgress,
+        images: options?.images,
         memoryContext: memCtx,
         deliveryTarget: options?.actor?.deliveryTarget,
         actor: options?.actor,

@@ -1,12 +1,13 @@
 import { randomUUID } from "node:crypto";
-import { appendFileSync, mkdirSync, readdirSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from "node:fs";
+import { extname, join } from "node:path";
 import {
   classifyTaskError,
   isAbortError,
   type AgentBridge,
   type TaskFailureKind,
 } from "./agent-bridge";
+import { MEDIA_DIR } from "./dingtalk-api";
 import type { HostToolServer, McpToolDefinition } from "./mcp/host-tool-server";
 
 interface SessionTaskState {
@@ -22,6 +23,7 @@ export interface TaskAgentControllerOptions {
   logDir?: string;
   retentionDays?: number;
   nowProvider?: () => Date;
+  mediaDir?: string;
 }
 
 export interface TaskAgentController {
@@ -39,6 +41,7 @@ type TaskAgentLogEvent =
       resumed: boolean;
       requestedContinue: boolean;
       replacedPrevious: boolean;
+      imageCount: number;
       questionPreview: string;
     }
   | {
@@ -152,6 +155,45 @@ function formatTaskFailureReply(kind: TaskFailureKind): string {
   }
 }
 
+function stageTaskImages(
+  sourcePaths: readonly string[] | undefined,
+  mediaDir: string,
+  taskId: string
+): string[] {
+  if (!sourcePaths || sourcePaths.length === 0) {
+    return [];
+  }
+  mkdirSync(mediaDir, { recursive: true });
+  const runTag = randomUUID().slice(0, 8);
+  const staged: string[] = [];
+  for (let idx = 0; idx < sourcePaths.length; idx++) {
+    const src = sourcePaths[idx];
+    if (!src || !existsSync(src)) {
+      continue;
+    }
+    const rawExt = extname(src);
+    const ext = /^\.[a-zA-Z0-9]{1,8}$/.test(rawExt) ? rawExt : ".img";
+    const dest = join(mediaDir, `task-${taskId}-${runTag}-${idx}${ext}`);
+    try {
+      copyFileSync(src, dest);
+      staged.push(dest);
+    } catch (err) {
+      console.warn(`[TaskAgent] failed to stage image for ${taskId}:`, err);
+    }
+  }
+  return staged;
+}
+
+function cleanupStagedImages(paths: readonly string[]): void {
+  for (const filePath of paths) {
+    try {
+      rmSync(filePath, { force: true });
+    } catch {
+      // ignore cleanup errors
+    }
+  }
+}
+
 /**
  * Manages background read-only code assistant tasks delegated from the main chat agent via MCP.
  * Supports cancelling, replacing in-flight queries, and resuming the last completed session.
@@ -161,6 +203,7 @@ export function createTaskAgentController(
   options: TaskAgentControllerOptions = {}
 ): TaskAgentController {
   const sessionTasks = new Map<string, SessionTaskState>();
+  const mediaDir = options.mediaDir ?? MEDIA_DIR;
   const logger = createTaskAgentLogger(
     options.logDir,
     options.nowProvider,
@@ -240,6 +283,8 @@ export function createTaskAgentController(
         const activeEntry = { taskId: taskSessionId, controller, startedAt };
         state.active = activeEntry;
 
+        const stagedImages = stageTaskImages(turnCtx?.images, mediaDir, taskSessionId);
+
         logger.log({
           type: "started",
           taskId: taskSessionId,
@@ -247,17 +292,23 @@ export function createTaskAgentController(
           resumed,
           requestedContinue: shouldContinue,
           replacedPrevious: cancelledPrevious,
+          imageCount: stagedImages.length,
           questionPreview: question.slice(0, 200),
         });
         console.log(
           `[TaskAgent] started background task ${taskSessionId} for ${chatSessionId}${
             resumed ? " (resumed)" : ""
-          }${cancelledPrevious ? " (replaced previous)" : ""}`
+          }${cancelledPrevious ? " (replaced previous)" : ""}${
+            stagedImages.length > 0 ? ` [${stagedImages.length} image(s)]` : ""
+          }`
         );
 
         // Run task agent in the background so pi's MCP call never hits the 60s tool timeout.
         void taskAgent
-          .ask(taskSessionId, question, { signal: controller.signal })
+          .ask(taskSessionId, question, {
+            signal: controller.signal,
+            images: stagedImages.length > 0 ? stagedImages : undefined,
+          })
           .then(async (findings) => {
             if (state.active === activeEntry) {
               state.active = undefined;
@@ -329,6 +380,9 @@ export function createTaskAgentController(
                 console.error(`[TaskAgent] failed to notify error for ${taskSessionId}:`, notifyErr);
               }
             }
+          })
+          .finally(() => {
+            cleanupStagedImages(stagedImages);
           });
 
         const prefix = cancelledPrevious

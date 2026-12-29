@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { isAbortError, TaskExecutionError } from "./agent-bridge";
 import { ClaudeBridge } from "./claude-bridge";
 
@@ -214,5 +214,27 @@ describe("ClaudeBridge TaskExecutionError classification", () => {
     ]) {
       expect(allowed).toContain(pattern);
     }
+  });
+
+  it("passes --add-dir and refined image instruction when images are provided", async () => {
+    const dir = makeTempDir();
+    const imgDir = makeTempDir();
+    const imgPath = join(imgDir, "ui.png");
+    writeFileSync(imgPath, "png-bytes");
+
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-images",
+      `const stdinText = await new Response(Bun.stdin.stream()).text();\nprocess.stdout.write(JSON.stringify({ args: process.argv.slice(2), stdin: stdinText }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    const raw = await bridge.ask("s-img", "check this screenshot", { images: [imgPath] });
+    const parsed = JSON.parse(raw) as { args: string[]; stdin: string };
+    const addDirIdx = parsed.args.indexOf("--add-dir");
+    expect(addDirIdx).toBeGreaterThanOrEqual(0);
+    expect(parsed.args[addDirIdx + 1]).toBe(dirname(resolve(imgPath)));
+    expect(parsed.stdin).toContain("如与当前排查有关请使用 Read 工具查看原图细节后再回答（若包含无关表情包请忽略）");
+    expect(parsed.stdin).toContain(resolve(imgPath));
   });
 });

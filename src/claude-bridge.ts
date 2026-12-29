@@ -341,7 +341,7 @@ export class ClaudeBridge implements AgentBridge {
 
     const effectivePrompt =
       images.length > 0
-        ? `[用户附带了以下图片，请使用 Read 工具查看后再回答：\n${images.map((p) => `- ${p}`).join("\n")}\n]\n\n${prompt}`
+        ? `[用户附带了以下图片，如与当前排查有关请使用 Read 工具查看原图细节后再回答（若包含无关表情包请忽略）：\n${images.map((p) => `- ${p}`).join("\n")}\n]\n\n${prompt}`
         : prompt;
 
     const proc = Bun.spawn([this.bin, ...args], {
