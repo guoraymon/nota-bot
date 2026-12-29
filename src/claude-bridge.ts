@@ -205,6 +205,13 @@ export class ClaudeBridge implements AgentBridge {
    * Requests for the same sessionId are serialized to avoid session races.
    */
   ask(sessionId: string, prompt: string, options: AgentAskOptions = {}): Promise<string> {
+    if (options.bare) {
+      if (options.signal?.aborted) {
+        return Promise.reject(new TaskAbortedError());
+      }
+      return this.run(sessionId, prompt, options);
+    }
+
     const trimmed = prompt.trim();
     if (trimmed === "/reset" || trimmed === "/new") {
       this.sessions.set(sessionId, { uuid: randomUUID(), initialized: false });
@@ -250,7 +257,7 @@ export class ClaudeBridge implements AgentBridge {
     }
 
     let entry: SessionEntry;
-    if (options.ephemeral) {
+    if (options.ephemeral || options.bare) {
       entry = { uuid: randomUUID(), initialized: false };
     } else {
       const existing = this.sessions.get(sessionId);
@@ -274,37 +281,48 @@ export class ClaudeBridge implements AgentBridge {
       args.push("--model", this.model);
     }
 
-    if (this.maxTurns) {
+    if (options.bare) {
+      args.push("--max-turns", "1");
+    } else if (this.maxTurns) {
       args.push("--max-turns", String(this.maxTurns));
     }
 
-    const promptFile = this.resolveSystemPromptFile(options.systemPromptFile);
-    if (promptFile) {
-      args.push("--system-prompt-file", promptFile);
-    }
+    if (!options.bare) {
+      const promptFile = this.resolveSystemPromptFile(options.systemPromptFile);
+      if (promptFile) {
+        args.push("--system-prompt-file", promptFile);
+      }
 
-    const effectiveTools = options.allowedTools ?? this.allowedTools;
-    if (effectiveTools.length > 0) {
-      args.push("--allowedTools", effectiveTools.join(","));
-    }
+      const effectiveTools = options.allowedTools ?? this.allowedTools;
+      if (effectiveTools.length > 0) {
+        args.push("--allowedTools", effectiveTools.join(","));
+      }
 
-    const allowsBash = effectiveTools.some(
-      (tool) => tool === "Bash" || tool.startsWith("Bash(")
-    );
-    if (!allowsBash) {
-      args.push("--disallowedTools", DEFAULT_DENY_TOOLS.join(","));
+      const allowsBash = effectiveTools.some(
+        (tool) => tool === "Bash" || tool.startsWith("Bash(")
+      );
+      if (!allowsBash) {
+        args.push("--disallowedTools", DEFAULT_DENY_TOOLS.join(","));
+      }
+    } else {
+      args.push(
+        "--disallowedTools",
+        [...DEFAULT_DENY_TOOLS, "Read", "Grep", "Glob", "WebFetch", "WebSearch"].join(",")
+      );
     }
 
     const effectiveCwd = options.cwd ? resolve(options.cwd) : this.cwd;
     args.push("--settings", this.localSettingsPath);
 
-    const extraDirs = new Set(options.cwd ? [] : this.allowedPaths);
     const images = (options.images ?? []).map((p) => resolve(p));
-    for (const imgPath of images) {
-      extraDirs.add(dirname(imgPath));
-    }
-    for (const dir of extraDirs) {
-      args.push("--add-dir", dir);
+    if (!options.bare) {
+      const extraDirs = new Set(options.cwd ? [] : this.allowedPaths);
+      for (const imgPath of images) {
+        extraDirs.add(dirname(imgPath));
+      }
+      for (const dir of extraDirs) {
+        args.push("--add-dir", dir);
+      }
     }
 
     const effectivePrompt =
@@ -356,12 +374,15 @@ export class ClaudeBridge implements AgentBridge {
         throw new Error(`claude CLI failed (${exitCode}): ${detail}`);
       }
 
-      if (!options.ephemeral && !entry.initialized) {
+      if (!options.ephemeral && !options.bare && !entry.initialized) {
         entry.initialized = true;
         this.saveSessions();
       }
 
       const reply = stdout.trim() || "(空回复)";
+      if (options.bare) {
+        return reply;
+      }
       const outbound = this.safety?.checkOutbound(reply);
       if (outbound && !outbound.allowed) {
         console.warn(`[Safety] blocked outbound for ${sessionId}: ${outbound.reason}`);

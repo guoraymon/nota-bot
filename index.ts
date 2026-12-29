@@ -123,6 +123,9 @@ function wrapPiWithTools(
 ): AgentBridge {
   return memoryInjector.wrap({
     async ask(sessionId, prompt, options) {
+      if (options?.bare) {
+        return piMain.ask(sessionId, prompt, options);
+      }
       if (commandHandler) {
         const directReply = commandHandler(sessionId, prompt.trim());
         if (directReply !== undefined) {

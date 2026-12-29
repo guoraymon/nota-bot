@@ -24,6 +24,7 @@ import { MessageBatcher } from "../message-batcher";
 import type { DeliveryTarget } from "../scheduler/types";
 import type { StickerLibrary } from "../stickers";
 import { GroupContextBuffer } from "./qq-group-context";
+import { GroupInterjector } from "./qq-interjector";
 import { createQQLogger } from "./qq-logger";
 import {
   QQ_PASSTHROUGH_COMMANDS,
@@ -31,6 +32,7 @@ import {
   extractQQInput,
   mergeQQBatch,
   resolveQQRawContent,
+  type ExtractedQQInput,
   type QQBatchItem,
 } from "./qq-parser";
 
@@ -420,6 +422,104 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
   const replyLimiter = new ReplyLimiter();
   const refStore = new MemoryRefIndexStore(1000);
   const groupContext = new GroupContextBuffer();
+
+  interface InterjectMeta {
+    parsed: ExtractedQQInput;
+    replyTarget: ReplyTarget;
+    authorId: string;
+    senderName: string;
+    sessionId: string;
+    messageId: string;
+  }
+
+  const interjector = new GroupInterjector<InterjectMeta>({
+    judge: (groupKey, prompt, signal) =>
+      agent.ask(`${groupKey}-judge`, prompt, { bare: true, signal }),
+    getRecentHistory: (groupKey, limit) => groupContext.getRecentForJudge(groupKey, limit),
+    getLatestSeq: (groupKey) => groupContext.getLatestSeq(groupKey),
+    onDecision: (info) => {
+      logger.log({
+        type: "interject_decision",
+        label,
+        groupKey: info.groupKey,
+        action: info.action,
+        reason: info.reason,
+        verdict: info.verdict,
+      });
+    },
+    onInterject: async (groupKey, candidate, _verdict) => {
+      const meta = candidate.meta;
+      const unreadContext = groupContext.consumeUnreadContext(
+        meta.sessionId,
+        new Set([meta.messageId])
+      );
+      const hint =
+        "[系统提示：这是你在群聊中的自然插话，请简短自然地接一句，不要生硬称呼或长篇大论；如果结合上下文觉得还是不适合插话，请只回复 [SKIP]]";
+      const basePrompt = formatQQPrompt(
+        resolveQQRawContent(meta.parsed),
+        true,
+        meta.senderName
+      );
+      const prompt = [unreadContext, hint, basePrompt].filter(Boolean).join("\n\n");
+
+      const deliveryTarget: Extract<DeliveryTarget, { channel: "qq" }> = {
+        channel: "qq",
+        channelKey: label,
+        isGroup: true,
+        targetId: meta.replyTarget.targetId,
+        systemPromptFile,
+      };
+
+      const downloadedImages: string[] = [];
+      try {
+        for (const url of meta.parsed.imageUrls) {
+          downloadedImages.push(await downloadQQImage(url));
+        }
+        const reply = await agent.ask(meta.sessionId, prompt, {
+          systemPromptFile,
+          images: downloadedImages.length > 0 ? downloadedImages : undefined,
+          actor: {
+            channel: "qq",
+            isGroup: true,
+            userId: meta.authorId,
+            isOwner: ownerSet.has(meta.authorId),
+            deliveryTarget,
+          },
+        });
+        const trimmed = reply.trim();
+        if (!trimmed || trimmed === "[SKIP]") {
+          return false;
+        }
+        if (!interjector.isFresh(groupKey, candidate)) {
+          logger.log({
+            type: "interject_decision",
+            label,
+            groupKey,
+            action: "discard_stale",
+            reason: "stale_after_generation",
+          });
+          return false;
+        }
+        await sendReply(meta.sessionId, meta.replyTarget, reply);
+        const cleanReply = stickers ? stickers.extract(reply).text : reply;
+        if (cleanReply) {
+          groupContext.recordBotReply(meta.sessionId, cleanReply);
+        }
+        return true;
+      } catch (err) {
+        console.error(`[${label} Interject ${groupKey}] error:`, err);
+        return false;
+      } finally {
+        for (const imgPath of downloadedImages) {
+          try {
+            rmSync(imgPath, { force: true });
+          } catch {
+            // ignore cleanup errors
+          }
+        }
+      }
+    },
+  });
   const sessionStore = new FileKVStore({
     dir: options.sessionDir ?? ".qq",
     fileName: `session-${sanitizeQQSessionSegment(label)}.json`,
@@ -712,13 +812,35 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     const msgTimestamp = Date.parse(msg.timestamp) || Date.now();
 
     if (isGroup && mention && !mention.shouldAnswer) {
-      groupContext.record(sessionId, {
+      const recorded = groupContext.record(sessionId, {
         messageId: msg.messageId,
         senderId: msg.author.id,
         senderName,
         text: parsed.historySummary,
         timestamp: msgTimestamp,
       });
+      if (recorded) {
+        interjector.observe(sessionId, {
+          seq: recorded.seq,
+          messageId: msg.messageId,
+          senderId: msg.author.id,
+          senderName,
+          text: parsed.text,
+          isMediaOnly: parsed.isMediaOnly,
+          isReplyToOther: parsed.isReplyToOther,
+          hasMentionOthers: parsed.hasMentionOthers,
+          hasMentionEveryone: parsed.hasMentionEveryone,
+          timestamp: recorded.timestamp,
+          meta: {
+            parsed,
+            replyTarget,
+            authorId: msg.author.id,
+            senderName,
+            sessionId,
+            messageId: msg.messageId,
+          },
+        });
+      }
       logger.log({
         type: "inbound_ignored",
         label,
@@ -728,6 +850,10 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         scope,
       });
       return;
+    }
+
+    if (isGroup) {
+      interjector.onExplicitTrigger(sessionId);
     }
 
     const rawContent = resolveQQRawContent(parsed);
@@ -762,6 +888,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       batcher.cancel(batchKey);
       if (isGroup && (rawContent === "/new" || rawContent === "/reset")) {
         groupContext.reset(sessionId);
+        interjector.reset(sessionId);
       }
       await dispatchBatch(rawContent, [], meta, 1, [msg.messageId]);
       return;
@@ -844,6 +971,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
 
   return {
     stop: async () => {
+      interjector.stop();
       batcher.stop();
       abortController.abort();
       bot.stop();

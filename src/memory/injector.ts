@@ -35,7 +35,7 @@ export class MemorySnapshotInjector {
       this.injectedSessions.delete(sessionId);
       return { prompt };
     }
-    if (options?.ephemeral || trimmed === "/cancel" || trimmed === "/stop") {
+    if (options?.ephemeral || options?.bare || trimmed === "/cancel" || trimmed === "/stop") {
       return { prompt };
     }
     if (this.injectedSessions.has(sessionId)) {

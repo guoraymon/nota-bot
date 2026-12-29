@@ -64,6 +64,14 @@ export type QQLogEvent =
       durationMs: number;
     }
   | {
+      type: "interject_decision";
+      label: string;
+      groupKey: string;
+      action: "skip_prefilter" | "pause" | "skip_judge" | "discard_stale" | "interject" | "judge_error";
+      reason: string;
+      verdict?: unknown;
+    }
+  | {
       type: "gateway_event";
       label: string;
       event: string;

@@ -41,6 +41,8 @@ export interface AgentAskOptions {
   signal?: AbortSignal;
   actor?: AgentActorContext;
   ephemeral?: boolean;
+  /** Stateless, tool-free, system-prompt-free call (e.g. lightweight group interjection judge). */
+  bare?: boolean;
   turnId?: string;
   /** Override subprocess working directory for this call only (e.g. isolated git worktree). */
   cwd?: string;

@@ -183,6 +183,13 @@ export class PiBridge implements AgentBridge {
    * Requests for the same sessionId are serialized to avoid session file races.
    */
   ask(sessionId: string, prompt: string, options: PiAskOptions = {}): Promise<string> {
+    if (options.bare) {
+      if (options.signal?.aborted) {
+        return Promise.reject(new TaskAbortedError());
+      }
+      return this.run(sessionId, prompt, options);
+    }
+
     const trimmed = prompt.trim();
     if (trimmed === "/reset" || trimmed === "/new") {
       this.sessionEpochs.set(sessionId, Date.now());
@@ -321,45 +328,50 @@ export class PiBridge implements AgentBridge {
       ].join("\n");
     }
 
-    const args = options.ephemeral
-      ? ["-p", "--no-session"]
-      : ["-p", "--session-id", sessionId];
+    const args = options.bare
+      ? ["-p", "--no-session", "--no-tools", "--no-mcp"]
+      : options.ephemeral
+        ? ["-p", "--no-session"]
+        : ["-p", "--session-id", sessionId];
     if (this.model) {
       args.push("--model", this.model);
     }
-    if (this.sessionDir) {
-      args.push("--session-dir", this.sessionDir);
-    }
-    const promptFile = options.systemPromptFile ?? this.systemPromptFile;
-    if (promptFile) {
-      args.push("--append-system-prompt", promptFile);
-    }
-    for (const ctxFile of this.contextFiles) {
-      args.push("--append-system-prompt", ctxFile);
-    }
-    if (this.workspacePromptFile) {
-      args.push("--append-system-prompt", this.workspacePromptFile);
-    }
-    if (this.guardrailPromptFile) {
-      args.push("--append-system-prompt", this.guardrailPromptFile);
-    }
+    if (!options.bare) {
+      if (this.sessionDir) {
+        args.push("--session-dir", this.sessionDir);
+      }
+      const promptFile = options.systemPromptFile ?? this.systemPromptFile;
+      if (promptFile) {
+        args.push("--append-system-prompt", promptFile);
+      }
+      for (const ctxFile of this.contextFiles) {
+        args.push("--append-system-prompt", ctxFile);
+      }
+      if (this.workspacePromptFile) {
+        args.push("--append-system-prompt", this.workspacePromptFile);
+      }
+      if (this.guardrailPromptFile) {
+        args.push("--append-system-prompt", this.guardrailPromptFile);
+      }
 
-    if (this.mcpServer) {
-      const serverName = this.mcpServer.serverName ?? "nota_fs";
-      // Disable all built-in tools; only allow the scoped read-only MCP server.
-      args.push("--no-builtin-tools", "--approve", "--tools", `mcp__${serverName}__*`);
-    } else if (this.tools && this.tools.length > 0) {
-      args.push("--tools", this.tools.join(","));
-    } else if (this.noTools) {
-      args.push("--no-tools", "--no-mcp");
+      if (this.mcpServer) {
+        const serverName = this.mcpServer.serverName ?? "nota_fs";
+        // Disable all built-in tools; only allow the scoped read-only MCP server.
+        args.push("--no-builtin-tools", "--approve", "--tools", `mcp__${serverName}__*`);
+      } else if (this.tools && this.tools.length > 0) {
+        args.push("--tools", this.tools.join(","));
+      } else if (this.noTools) {
+        args.push("--no-tools", "--no-mcp");
+      }
     }
-    const env = this.mcpServer
-      ? {
-          ...process.env,
-          [MCP_TOKEN_ENV_VAR]: this.mcpServer.token,
-          [MCP_TURN_ENV_VAR]: options.turnId ?? "",
-        }
-      : process.env;
+    const env =
+      !options.bare && this.mcpServer
+        ? {
+            ...process.env,
+            [MCP_TOKEN_ENV_VAR]: this.mcpServer.token,
+            [MCP_TURN_ENV_VAR]: options.turnId ?? "",
+          }
+        : process.env;
 
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: this.cwd,
@@ -403,6 +415,9 @@ export class PiBridge implements AgentBridge {
       }
 
       const reply = stdout.trim() || "(空回复)";
+      if (options.bare) {
+        return reply;
+      }
       if (/<\s*[|｜]\s*[|｜]?\s*DSML/i.test(reply)) {
         console.warn(`[PiBridge] suppressed leaked tool markup for ${sessionId}`);
         return "出于安全与权限限制，目前只开放了代码只读权限，不能直接修改文件或执行命令；不过我可以帮你查代码、定位原因并整理好修复方案，需要的话直接告诉我具体问题就好。";
