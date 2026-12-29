@@ -25,6 +25,7 @@ import { MessageBatcher } from "../message-batcher";
 import type { DeliveryTarget } from "../scheduler/types";
 import type { StickerLibrary } from "../stickers";
 import { GroupContextBuffer } from "./qq-group-context";
+import { GroupTurnScheduler } from "./qq-group-scheduler";
 import { GroupConversationGate } from "./qq-interjector";
 import { createQQLogger } from "./qq-logger";
 import {
@@ -43,9 +44,10 @@ export { QQ_PASSTHROUGH_COMMANDS };
 
 const DEFAULT_MAX_CHUNK_CHARS = 4500;
 const DEFAULT_CHUNK_DELAY_MS = 350;
-const QQ_SKIP_TOKEN_RE = /^\[SKIP\][.。!！]*$/i;
-const QQ_EXPLICIT_SKIP_RETRY_PROMPT =
-  "[系统提示：上一条消息是在直接 @ 你或叫你，不是免 @ 旁听消息，不能输出 [SKIP]。请针对上一条群成员的话正常自然回复。]";
+const GROUP_HOT_DELAY_MS = 2_500;
+const GROUP_HOT_MAX_WAIT_MS = 8_000;
+const GROUP_COLD_DELAY_MS = 8_000;
+const GROUP_COLD_MAX_WAIT_MS = 25_000;
 
 export interface QQChannelOptions {
   channel: ChannelConfig;
@@ -132,41 +134,6 @@ export function buildQQSessionId(scope: "c2c" | "group", targetId: string): stri
 
 export function formatQQSenderName(author: { id: string; name?: string }): string {
   return author.name?.trim() || author.id.slice(0, 8);
-}
-
-export function isQQSkipToken(text: string): boolean {
-  return QQ_SKIP_TOKEN_RE.test(text.trim());
-}
-
-export function isQQFollowupSkipReply(text: string): boolean {
-  return !text.trim() || isQQSkipToken(text);
-}
-
-export async function resolveQQAgentReply(params: {
-  initialReply: string;
-  isFollowup: boolean;
-  retryExplicitSkip: () => Promise<string>;
-}): Promise<
-  | { action: "send"; reply: string }
-  | { action: "skip_followup" }
-  | { action: "suppress_explicit_skip" }
-> {
-  if (params.isFollowup) {
-    if (isQQFollowupSkipReply(params.initialReply)) {
-      return { action: "skip_followup" };
-    }
-    return { action: "send", reply: params.initialReply };
-  }
-
-  if (isQQSkipToken(params.initialReply)) {
-    const retried = await params.retryExplicitSkip();
-    if (isQQFollowupSkipReply(retried)) {
-      return { action: "suppress_explicit_skip" };
-    }
-    return { action: "send", reply: retried };
-  }
-
-  return { action: "send", reply: params.initialReply };
 }
 
 export function formatQQPrompt(
@@ -454,6 +421,8 @@ export async function deliverQQReply(params: DeliverQQReplyParams): Promise<void
   }
 }
 
+type QQTriggerKind = "direct" | "followup" | "ambient";
+
 interface PendingQQMeta {
   authorId: string;
   senderName: string;
@@ -461,9 +430,15 @@ interface PendingQQMeta {
   sessionId: string;
   replyTarget: ReplyTarget;
   messageIds: string[];
-  isFollowup?: boolean;
+  triggerKind: QQTriggerKind;
   wasMentioned?: boolean;
   isReplyToBot?: boolean;
+}
+
+interface PendingGroupTurn {
+  rawContent: string;
+  imageUrls: string[];
+  meta: PendingQQMeta;
 }
 
 export async function startQQChannel(options: QQChannelOptions): Promise<QQChannelHandle> {
@@ -680,6 +655,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     batchMessageIds?: readonly string[]
   ) => {
     const isCommand = QQ_PASSTHROUGH_COMMANDS.has(rawContent);
+    const releaseBusy = meta.isGroup ? groupScheduler.markBusy(meta.sessionId) : undefined;
     const basePrompt = formatQQPrompt(rawContent, meta.isGroup, meta.senderName, {
       wasMentioned: meta.wasMentioned,
       isReplyToBot: meta.isReplyToBot,
@@ -693,25 +669,26 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         : undefined;
     const unreadContext = unread?.context;
     const effectiveImageUrls = mergeQQImageUrls(unread?.imageUrls ?? [], imageUrls);
-    const followupHint =
-      meta.isGroup && !isCommand && meta.isFollowup
-        ? "[系统提示：这条消息没有 @ 你，只是因为群里刚和你聊过才顺带转给你。如果是在接着跟你聊、起哄或补充信息，请简短自然地接一句；如果明显是群友之间互聊与你无关、或无需接话，请只回复 [SKIP]（注意：只有带本条提示的未 @ 消息才允许输出 [SKIP]）。]"
+    const turnHint =
+      meta.isGroup && !isCommand
+        ? meta.triggerKind === "followup"
+          ? "[系统提示：群里刚刚正在和你对话，群成员紧接着说了下面这些话（未再 @ 你）。请简短自然地顺着接一句，像群友聊天一样，不要长篇大论。]"
+          : meta.triggerKind === "ambient"
+            ? "[系统提示：你刚才旁听了群里这段公共闲聊（未 @ 你）。请像群里的熟悉搭档一样，自然、简短地冒泡接一句或回应大家的话题，不要生硬抢话或长篇大论。]"
+            : undefined
         : undefined;
-    const prompt = [unreadContext, followupHint, basePrompt].filter(Boolean).join("\n\n");
+    const prompt = [unreadContext, turnHint, basePrompt].filter(Boolean).join("\n\n");
     const scopeLabel = meta.isGroup
       ? `[${label} Group ${sanitizeQQSessionSegment(meta.replyTarget.targetId)}]`
       : `[${label} C2C]`;
+    const kindTag = meta.triggerKind === "direct" ? "" : ` [${meta.triggerKind}]`;
     console.log(
       `${scopeLabel} ${meta.senderName}: ${rawContent}${
         effectiveImageUrls.length > 0 ? ` [${effectiveImageUrls.length} image(s)]` : ""
-      }${unreadContext ? " [+group context]" : ""}${meta.isFollowup ? " [followup]" : ""}${
+      }${unreadContext ? " [+group context]" : ""}${kindTag}${
         batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""
       }`
     );
-
-    if (meta.isGroup && !isCommand && !meta.isFollowup) {
-      conversationGate.activate(meta.sessionId, false);
-    }
 
     const deliveryTarget: Extract<DeliveryTarget, { channel: "qq" }> = {
       channel: "qq",
@@ -728,78 +705,44 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       isOwner: ownerSet.has(meta.authorId),
       deliveryTarget,
     };
-    const handleProgress = async (text: string) => {
-      if (isQQSkipToken(text)) return;
-      await sendReply(meta.sessionId, meta.replyTarget, text);
-    };
 
     const downloadedImages: string[] = [];
     try {
       for (const url of effectiveImageUrls) {
         downloadedImages.push(await downloadQQImage(url));
       }
-      const initialReply = await agent.ask(meta.sessionId, prompt, {
+      const reply = await agent.ask(meta.sessionId, prompt, {
         systemPromptFile,
         images: downloadedImages.length > 0 ? downloadedImages : undefined,
-        onProgress: handleProgress,
+        onProgress: async (text) => {
+          await sendReply(meta.sessionId, meta.replyTarget, text);
+        },
         actor,
       });
-      const resolved = await resolveQQAgentReply({
-        initialReply,
-        isFollowup: Boolean(meta.isFollowup),
-        retryExplicitSkip: async () => {
-          console.warn(`${scopeLabel} unexpected [SKIP] on direct trigger, retrying once.`);
-          return agent.ask(meta.sessionId, QQ_EXPLICIT_SKIP_RETRY_PROMPT, {
-            systemPromptFile,
-            onProgress: handleProgress,
-            actor,
-          });
-        },
-      });
-      if (resolved.action === "skip_followup") {
-        const closed = conversationGate.recordSkip(meta.sessionId);
-        logger.log({
-          type: "interject_decision",
-          label,
-          groupKey: meta.sessionId,
-          action: "skip_model",
-          reason: closed ? "model_skip_close" : "model_skip",
-        });
-        return;
-      }
-      if (resolved.action === "suppress_explicit_skip") {
-        if (meta.isGroup) {
-          logger.log({
-            type: "interject_decision",
-            label,
-            groupKey: meta.sessionId,
-            action: "skip_model",
-            reason: "explicit_skip_suppressed",
-          });
+      await sendReply(meta.sessionId, meta.replyTarget, reply);
+      if (meta.isGroup && !isCommand) {
+        if (meta.triggerKind === "ambient") {
+          conversationGate.recordAmbient(meta.sessionId);
+        } else {
+          conversationGate.activate(meta.sessionId, meta.triggerKind === "followup");
         }
-        return;
-      }
-      if (meta.isGroup && !isCommand) {
-        conversationGate.activate(meta.sessionId, Boolean(meta.isFollowup));
-      }
-      await sendReply(meta.sessionId, meta.replyTarget, resolved.reply);
-      if (meta.isGroup && !isCommand) {
-        conversationGate.touch(meta.sessionId);
-        const cleanReply = stickers ? stickers.extract(resolved.reply).text : resolved.reply;
+        const cleanReply = stickers ? stickers.extract(reply).text : reply;
         if (cleanReply) {
           groupContext.recordBotReply(meta.sessionId, cleanReply);
         }
       }
     } catch (err) {
       console.error(`${scopeLabel} agent bridge error for ${meta.authorId}:`, err);
-      try {
-        await sendReplyTextOnly(
-          meta.sessionId,
-          meta.replyTarget,
-          "抱歉，处理消息时出错了，请稍后再试。"
-        );
-      } catch (replyErr) {
-        console.error(`${scopeLabel} failed to send error reply:`, replyErr);
+      if (meta.triggerKind === "direct") {
+        try {
+          await sendReplyTextOnly(
+            meta.sessionId,
+            meta.replyTarget,
+            "抱歉，处理消息时出错了，请稍后再试。"
+          );
+        } catch (replyErr) {
+          console.error(`${scopeLabel} failed to send error reply:`, replyErr);
+        }
       }
     } finally {
       for (const imgPath of downloadedImages) {
@@ -809,21 +752,36 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
           // ignore cleanup errors
         }
       }
+      releaseBusy?.();
     }
   };
+
+  const groupScheduler = new GroupTurnScheduler<PendingGroupTurn>({
+    onFire: async (_groupKey, turn, count) => {
+      await dispatchBatch(
+        turn.rawContent,
+        turn.imageUrls,
+        turn.meta,
+        count,
+        turn.meta.messageIds
+      );
+    },
+    onError: (groupKey, err) => {
+      console.error(`[${label}] group scheduler error for ${groupKey}:`, err);
+    },
+  });
 
   const batcher = new MessageBatcher<QQBatchItem<PendingQQMeta>>({
     debounceMs: options.debounceMs ?? 1500,
     onFlush: async (_key, items) => {
       const merged = mergeQQBatch(items);
       const batchMessageIds = items.flatMap((item) => item.meta.messageIds);
-      const isFollowup = items.every((item) => item.meta.isFollowup === true);
       const wasMentioned = items.some((item) => item.meta.wasMentioned === true);
       const isReplyToBot = items.some((item) => item.meta.isReplyToBot === true);
       await dispatchBatch(
         merged.rawContent,
         merged.imageUrls,
-        { ...merged.latest, isFollowup, wasMentioned, isReplyToBot },
+        { ...merged.latest, triggerKind: "direct", wasMentioned, isReplyToBot },
         items.length,
         batchMessageIds
       );
@@ -854,8 +812,8 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       msgId: msg.replyTarget.msgId,
     };
     const msgTimestamp = Date.parse(msg.timestamp) || Date.now();
+    const rawContent = resolveQQRawContent(parsed);
 
-    let isFollowup = false;
     let alreadyRecorded = false;
     if (isGroup && mention && !mention.shouldAnswer) {
       groupContext.record(sessionId, {
@@ -874,16 +832,19 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         isReplyToOther: parsed.isReplyToOther,
         hasMentionOthers: parsed.hasMentionOthers,
         hasMentionEveryone: parsed.hasMentionEveryone,
-        isCommand: QQ_ALL_COMMANDS.has(resolveQQRawContent(parsed)),
+        isCommand: QQ_ALL_COMMANDS.has(rawContent),
       });
-      logger.log({
-        type: "interject_decision",
-        label,
-        groupKey: sessionId,
-        action: decision.action,
-        reason: decision.reason,
-      });
+      if (decision.action === "pause") {
+        groupScheduler.cancel(sessionId);
+      }
       if (decision.action === "skip" || decision.action === "pause") {
+        logger.log({
+          type: "interject_decision",
+          label,
+          groupKey: sessionId,
+          action: decision.action,
+          reason: decision.reason,
+        });
         logger.log({
           type: "inbound_ignored",
           label,
@@ -894,10 +855,69 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         });
         return;
       }
-      isFollowup = decision.action === "trigger_followup";
+      if (decision.action === "trigger_followup" || decision.action === "trigger_ambient") {
+        if (groupScheduler.isBusy(sessionId)) {
+          logger.log({
+            type: "interject_decision",
+            label,
+            groupKey: sessionId,
+            action: "skip",
+            reason: "bot_busy",
+          });
+          logger.log({
+            type: "inbound_ignored",
+            label,
+            rawEventType: msg.rawEventType,
+            messageId: msg.messageId,
+            reason: "buffered_group_context:bot_busy",
+            scope,
+          });
+          return;
+        }
+        logger.log({
+          type: "interject_decision",
+          label,
+          groupKey: sessionId,
+          action: decision.action,
+          reason: decision.reason,
+        });
+        const triggerKind: QQTriggerKind =
+          decision.action === "trigger_followup" ? "followup" : "ambient";
+        const meta: PendingQQMeta = {
+          authorId: msg.author.id,
+          senderName,
+          isGroup,
+          sessionId,
+          replyTarget,
+          messageIds: [msg.messageId],
+          triggerKind,
+          wasMentioned: false,
+          isReplyToBot: false,
+        };
+        const timing =
+          triggerKind === "followup"
+            ? { delayMs: GROUP_HOT_DELAY_MS, maxWaitMs: GROUP_HOT_MAX_WAIT_MS }
+            : { delayMs: GROUP_COLD_DELAY_MS, maxWaitMs: GROUP_COLD_MAX_WAIT_MS };
+        groupScheduler.schedule(
+          sessionId,
+          { rawContent, imageUrls: parsed.imageUrls, meta },
+          timing
+        );
+        return;
+      }
+      // decision.action === "trigger_name" -> fast channel
+      logger.log({
+        type: "interject_decision",
+        label,
+        groupKey: sessionId,
+        action: decision.action,
+        reason: decision.reason,
+      });
+      groupScheduler.cancel(sessionId);
+    } else if (isGroup) {
+      groupScheduler.cancel(sessionId);
     }
 
-    const rawContent = resolveQQRawContent(parsed);
     if (rawContent === "/id") {
       console.log(`[${label} ${isGroup ? "Group" : "C2C"}] ${senderName}: /id`);
       const text = formatQQIdReply({
@@ -922,7 +942,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       sessionId,
       replyTarget,
       messageIds: [msg.messageId],
-      isFollowup,
+      triggerKind: "direct",
       wasMentioned: Boolean(isGroup && mention?.wasMentioned),
       isReplyToBot: Boolean(isGroup && (parsed.isReplyToBot || mention?.implicit)),
     };
@@ -930,9 +950,12 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     const batchKey = `${sessionId}::${msg.author.id}`;
     if (QQ_PASSTHROUGH_COMMANDS.has(rawContent)) {
       batcher.cancel(batchKey);
-      if (isGroup && (rawContent === "/new" || rawContent === "/reset")) {
-        groupContext.reset(sessionId);
-        conversationGate.reset(sessionId);
+      if (isGroup) {
+        groupScheduler.cancel(sessionId);
+        if (rawContent === "/new" || rawContent === "/reset") {
+          groupContext.reset(sessionId);
+          conversationGate.reset(sessionId);
+        }
       }
       await dispatchBatch(rawContent, [], meta, 1, [msg.messageId]);
       return;
@@ -1017,6 +1040,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
   return {
     stop: async () => {
       batcher.stop();
+      groupScheduler.stop();
       abortController.abort();
       bot.stop();
       sessionStore.flush();

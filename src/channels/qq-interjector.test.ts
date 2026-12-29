@@ -55,20 +55,21 @@ describe("GroupConversationGate", () => {
     ).toEqual({ action: "skip", reason: "command_requires_mention" });
   });
 
-  test("supports group-wide active follow-up window for any speaker, touch, cap, and expiry", () => {
+  test("supports hot-chat follow-up window for any speaker, touch, cap with cooldown, and expiry into cold chat", () => {
     let clock = 10_000;
     const gate = new GroupConversationGate({
       windowMs: 60_000,
       maxConsecutiveFollowups: 2,
+      ambientCooldownMs: 60_000,
       now: () => clock,
     });
 
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "有人吗" }))).toEqual({
-      action: "skip",
-      reason: "no_active_window",
+      action: "trigger_ambient",
+      reason: "ambient_window",
     });
 
-    // Explicit trigger opens group-wide window
+    // Explicit trigger opens group-wide hot-chat window
     gate.activate("g1", false);
 
     // Media-only message does not consume followup or close window
@@ -77,7 +78,7 @@ describe("GroupConversationGate", () => {
       reason: "media_only",
     });
 
-    // 1st follow-up from a different member also triggers within the active window
+    // 1st follow-up from a different member triggers within the active window
     clock += 20_000;
     expect(
       gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "大胆说" }))
@@ -99,23 +100,34 @@ describe("GroupConversationGate", () => {
     });
     gate.activate("g1", true);
 
-    // maxConsecutiveFollowups=2 reached
+    // maxConsecutiveFollowups=2 reached -> closes hot window and enters ambient cooldown
     clock += 5_000;
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还有一句" }))).toEqual({
       action: "skip",
       reason: "max_consecutive_followups",
     });
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "再说一句" }))).toEqual({
+      action: "skip",
+      reason: "ambient_cooldown",
+    });
 
-    // Expiry closes window
+    // Cooldown expires -> cold-chat ambient re-enabled
+    clock += 60_000;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "晚上吃啥" }))).toEqual({
+      action: "trigger_ambient",
+      reason: "ambient_window",
+    });
+
+    // Hot window expiry falls back to cold-chat ambient
     gate.activate("g1", false);
     clock += 60_001;
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还在吗" }))).toEqual({
-      action: "skip",
-      reason: "no_active_window",
+      action: "trigger_ambient",
+      reason: "ambient_window",
     });
   });
 
-  test("allows @other and reply_to_other during active window without pausing bot", () => {
+  test("filters @other and reply_to_other in both cold and hot chat without closing hot window or pausing", () => {
     const gate = new GroupConversationGate({
       triggerNames: ["小怜"],
       windowMs: 60_000,
@@ -132,47 +144,62 @@ describe("GroupConversationGate", () => {
 
     gate.activate("g1", false);
 
-    // Inside active window -> allowed as follow-up for any member
+    // Inside active window -> still skipped (does not confuse bot or kill hot window)
     expect(
       gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u2", text: "@Bob 是他", hasMentionOthers: true }))
-    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+    ).toEqual({ action: "skip", reason: "mention_others" });
     expect(
       gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "怎么不回我", isReplyToOther: true }))
-    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+    ).toEqual({ action: "skip", reason: "reply_to_other" });
 
-    // Telling someone else to be quiet does not pause bot
+    // Telling someone else to be quiet does not pause bot or close hot window
     expect(
       gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "@Bob 别说话", hasMentionOthers: true }))
-    ).toEqual({ action: "trigger_followup", reason: "active_window" });
+    ).toEqual({ action: "skip", reason: "mention_others" });
     expect(
       gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "闭嘴", isReplyToOther: true }))
+    ).toEqual({ action: "skip", reason: "reply_to_other" });
+
+    // Hot window is still alive for open follow-up text
+    expect(
+      gate.evaluateUnmentioned("g1", makeSignal({ senderId: "u1", text: "你是徐哥粉丝吗" }))
     ).toEqual({ action: "trigger_followup", reason: "active_window" });
   });
 
-  test("recordSkip closes window after maxConsecutiveSkips and reply resets skip counter", () => {
+  test("recordAmbient starts ambient cooldown and opens hot-chat window", () => {
+    let clock = 10_000;
     const gate = new GroupConversationGate({
       windowMs: 60_000,
-      maxConsecutiveSkips: 2,
-      now: () => 10_000,
+      ambientCooldownMs: 90_000,
+      now: () => clock,
     });
 
-    gate.activate("g1", false);
-    expect(gate.recordSkip("g1")).toBe(false);
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "晚上吃啥" }))).toEqual({
+      action: "trigger_ambient",
+      reason: "ambient_window",
+    });
 
-    // Still open after 1 skip
-    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "继续聊" }))).toEqual({
+    gate.recordAmbient("g1");
+
+    // Immediately after ambient reply, open text continues as hot-chat follow-up
+    clock += 10_000;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "我也想吃火锅" }))).toEqual({
       action: "trigger_followup",
       reason: "active_window",
     });
 
-    // A reply resets consecutiveSkips to 0
-    gate.activate("g1", true);
-    expect(gate.recordSkip("g1")).toBe(false);
-    expect(gate.recordSkip("g1")).toBe(true);
-
-    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还在吗" }))).toEqual({
+    // Hot window expires at +60s, but ambient cooldown lasts until +90s
+    clock += 50_001;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "还有谁去" }))).toEqual({
       action: "skip",
-      reason: "no_active_window",
+      reason: "ambient_cooldown",
+    });
+
+    // After +90s cooldown expires, cold-chat ambient triggers again
+    clock += 30_000;
+    expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "明天周末啦" }))).toEqual({
+      action: "trigger_ambient",
+      reason: "ambient_window",
     });
   });
 
@@ -207,20 +234,20 @@ describe("GroupConversationGate", () => {
       reason: "matched_name:小怜",
     });
 
-    // clear drops active window only
+    // clear drops active window only (returns to cold ambient)
     gate.activate("g1", false);
     gate.clear("g1");
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "补充" }))).toEqual({
-      action: "skip",
-      reason: "no_active_window",
+      action: "trigger_ambient",
+      reason: "ambient_window",
     });
 
-    // reset clears pause & active state
-    gate.activate("g1", false);
+    // reset clears pause, cooldown, & active state
+    gate.recordAmbient("g1");
     gate.reset("g1");
     expect(gate.evaluateUnmentioned("g1", makeSignal({ text: "补充" }))).toEqual({
-      action: "skip",
-      reason: "no_active_window",
+      action: "trigger_ambient",
+      reason: "ambient_window",
     });
   });
 });

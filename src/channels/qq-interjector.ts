@@ -4,12 +4,12 @@ const PAUSE_PHRASE_RE =
 export interface GroupConversationGateOptions {
   /** Names/aliases that explicitly address the bot in group chat (case-insensitive substring). */
   triggerNames?: readonly string[];
-  /** Active follow-up window duration in milliseconds. Default: 60_000 (60s). */
+  /** Active follow-up (hot chat) window duration in milliseconds. Default: 60_000 (60s). */
   windowMs?: number;
-  /** Max consecutive unmentioned follow-ups allowed before requiring an explicit trigger. Default: 5. */
+  /** Max consecutive unmentioned follow-ups allowed before cooling down. Default: 4. */
   maxConsecutiveFollowups?: number;
-  /** Close the active window after this many consecutive model [SKIP] replies. Default: 2. */
-  maxConsecutiveSkips?: number;
+  /** Cooldown after an ambient reply or reaching maxConsecutiveFollowups. Default: 60_000 (60s). */
+  ambientCooldownMs?: number;
   /** Pause duration in milliseconds after a pause phrase. Default: 30 * 60_000 (30m). */
   pauseDurationMs?: number;
   /** Clock override for testing. */
@@ -29,17 +29,18 @@ export interface GroupMessageSignal {
 export type GroupTriggerDecision =
   | { readonly action: "trigger_name"; readonly matchedName: string; readonly reason: string }
   | { readonly action: "trigger_followup"; readonly reason: string }
+  | { readonly action: "trigger_ambient"; readonly reason: string }
   | { readonly action: "pause"; readonly reason: string }
   | { readonly action: "skip"; readonly reason: string };
 
 interface ActiveWindow {
   expiresAt: number;
   consecutiveFollowups: number;
-  consecutiveSkips: number;
 }
 
 interface GroupGateState {
   active?: ActiveWindow;
+  ambientCooldownUntil?: number;
   pausedUntil?: number;
 }
 
@@ -67,16 +68,17 @@ export function matchesTriggerName(
 }
 
 /**
- * Deterministic group chat trigger & group-wide active conversation window controller.
+ * Deterministic group chat trigger & hot/cold conversation window controller.
  * - Explicitly naming the bot (without @-mentioning or replying to others) triggers immediately.
- * - Within a short group-wide window after the bot replies, any member's follow-up triggers
- *   the main agent directly, which can output [SKIP] to back off naturally.
+ * - Messages that @-mention or reply to other members are always filtered out (in both hot and cold chat).
+ * - Within the hot-chat window after a bot reply, unmentioned text triggers `trigger_followup`.
+ * - Outside the hot-chat window (when not in cooldown), open text triggers `trigger_ambient`.
  */
 export class GroupConversationGate {
   private readonly triggerNames: readonly string[];
   private readonly windowMs: number;
   private readonly maxConsecutiveFollowups: number;
-  private readonly maxConsecutiveSkips: number;
+  private readonly ambientCooldownMs: number;
   private readonly pauseDurationMs: number;
   private readonly now: () => number;
   private readonly states = new Map<string, GroupGateState>();
@@ -95,8 +97,8 @@ export class GroupConversationGate {
     }
     this.triggerNames = normalized;
     this.windowMs = Math.max(0, options.windowMs ?? 60_000);
-    this.maxConsecutiveFollowups = Math.max(0, options.maxConsecutiveFollowups ?? 5);
-    this.maxConsecutiveSkips = Math.max(1, options.maxConsecutiveSkips ?? 2);
+    this.maxConsecutiveFollowups = Math.max(0, options.maxConsecutiveFollowups ?? 4);
+    this.ambientCooldownMs = Math.max(0, options.ambientCooldownMs ?? 60_000);
     this.pauseDurationMs = Math.max(0, options.pauseDurationMs ?? 30 * 60_000);
     this.now = options.now ?? (() => Date.now());
   }
@@ -113,6 +115,9 @@ export class GroupConversationGate {
   private pruneExpired(state: GroupGateState, now: number): void {
     if (state.active && now > state.active.expiresAt) {
       state.active = undefined;
+    }
+    if (state.ambientCooldownUntil !== undefined && now >= state.ambientCooldownUntil) {
+      state.ambientCooldownUntil = undefined;
     }
     if (state.pausedUntil !== undefined && now >= state.pausedUntil) {
       state.pausedUntil = undefined;
@@ -153,11 +158,11 @@ export class GroupConversationGate {
       return { action: "skip", reason: "mention_everyone" };
     }
 
-    if (signal.hasMentionOthers && !isActiveWindow) {
+    if (signal.hasMentionOthers) {
       return { action: "skip", reason: "mention_others" };
     }
 
-    if (signal.isReplyToOther && !isActiveWindow) {
+    if (signal.isReplyToOther) {
       return { action: "skip", reason: "reply_to_other" };
     }
 
@@ -178,16 +183,23 @@ export class GroupConversationGate {
       return { action: "skip", reason: "paused" };
     }
 
-    if (!state.active) {
-      return { action: "skip", reason: "no_active_window" };
+    if (state.active) {
+      if (state.active.consecutiveFollowups >= this.maxConsecutiveFollowups) {
+        state.active = undefined;
+        state.ambientCooldownUntil = Math.max(
+          state.ambientCooldownUntil ?? 0,
+          now + this.ambientCooldownMs
+        );
+        return { action: "skip", reason: "max_consecutive_followups" };
+      }
+      return { action: "trigger_followup", reason: "active_window" };
     }
 
-    if (state.active.consecutiveFollowups >= this.maxConsecutiveFollowups) {
-      state.active = undefined;
-      return { action: "skip", reason: "max_consecutive_followups" };
+    if (state.ambientCooldownUntil !== undefined && now < state.ambientCooldownUntil) {
+      return { action: "skip", reason: "ambient_cooldown" };
     }
 
-    return { action: "trigger_followup", reason: "active_window" };
+    return { action: "trigger_ambient", reason: "ambient_window" };
   }
 
   activate(groupKey: string, isFollowup = false): void {
@@ -198,14 +210,26 @@ export class GroupConversationGate {
       state.active = {
         expiresAt: now + this.windowMs,
         consecutiveFollowups: 0,
-        consecutiveSkips: 0,
       };
       return;
     }
     state.active = {
       expiresAt: now + this.windowMs,
       consecutiveFollowups: (state.active?.consecutiveFollowups ?? 0) + 1,
-      consecutiveSkips: 0,
+    };
+  }
+
+  /**
+   * Record a delivered ambient (cold-chat) reply: start ambient cooldown and open the hot-chat window.
+   */
+  recordAmbient(groupKey: string): void {
+    const now = this.now();
+    const state = this.getOrCreate(groupKey);
+    state.pausedUntil = undefined;
+    state.ambientCooldownUntil = now + this.ambientCooldownMs;
+    state.active = {
+      expiresAt: now + this.windowMs,
+      consecutiveFollowups: 0,
     };
   }
 
@@ -217,21 +241,6 @@ export class GroupConversationGate {
     const state = this.states.get(groupKey);
     if (!state?.active) return;
     state.active.expiresAt = now + this.windowMs;
-  }
-
-  /**
-   * Record a model [SKIP] during the active window.
-   * Returns true if the window was closed (either already absent or hit maxConsecutiveSkips).
-   */
-  recordSkip(groupKey: string): boolean {
-    const state = this.states.get(groupKey);
-    if (!state?.active) return true;
-    state.active.consecutiveSkips += 1;
-    if (state.active.consecutiveSkips >= this.maxConsecutiveSkips) {
-      state.active = undefined;
-      return true;
-    }
-    return false;
   }
 
   clear(groupKey: string): void {

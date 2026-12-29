@@ -12,9 +12,6 @@ import {
   formatQQIdReply,
   formatQQPrompt,
   formatQQSenderName,
-  isQQFollowupSkipReply,
-  isQQSkipToken,
-  resolveQQAgentReply,
   sanitizeQQSessionSegment,
 } from "./qq";
 import { createQQLogger } from "./qq-logger";
@@ -639,89 +636,5 @@ describe("deliverQQReply", () => {
       { target: { scope: "c2c", targetId: "u1", msgId: "m2" }, path: "/tmp/happy.png" },
       { target: { scope: "c2c", targetId: "u1" }, path: "/tmp/happy.png" },
     ]);
-  });
-});
-
-describe("QQ skip token handling", () => {
-  test("isQQSkipToken and isQQFollowupSkipReply recognize skip markers and blanks", () => {
-    expect(isQQSkipToken("[SKIP]")).toBe(true);
-    expect(isQQSkipToken("  [skip]。 ")).toBe(true);
-    expect(isQQSkipToken("[SKIP]!")).toBe(true);
-    expect(isQQSkipToken("")).toBe(false);
-    expect(isQQSkipToken("hello [SKIP]")).toBe(false);
-
-    expect(isQQFollowupSkipReply("")).toBe(true);
-    expect(isQQFollowupSkipReply("   ")).toBe(true);
-    expect(isQQFollowupSkipReply("[SKIP]")).toBe(true);
-    expect(isQQFollowupSkipReply("正常回复")).toBe(false);
-  });
-
-  test("resolveQQAgentReply skips follow-up skip/empty without retrying", async () => {
-    let retries = 0;
-    const retryExplicitSkip = async () => {
-      retries += 1;
-      return "retry";
-    };
-
-    expect(
-      await resolveQQAgentReply({ initialReply: "[SKIP]", isFollowup: true, retryExplicitSkip })
-    ).toEqual({ action: "skip_followup" });
-    expect(
-      await resolveQQAgentReply({ initialReply: " [skip]。", isFollowup: true, retryExplicitSkip })
-    ).toEqual({ action: "skip_followup" });
-    expect(
-      await resolveQQAgentReply({ initialReply: "   ", isFollowup: true, retryExplicitSkip })
-    ).toEqual({ action: "skip_followup" });
-    expect(
-      await resolveQQAgentReply({ initialReply: "好呀", isFollowup: true, retryExplicitSkip })
-    ).toEqual({ action: "send", reply: "好呀" });
-    expect(retries).toBe(0);
-  });
-
-  test("resolveQQAgentReply keeps normal/empty direct replies without retrying", async () => {
-    let retries = 0;
-    const retryExplicitSkip = async () => {
-      retries += 1;
-      return "retry";
-    };
-
-    expect(
-      await resolveQQAgentReply({ initialReply: "你好呀", isFollowup: false, retryExplicitSkip })
-    ).toEqual({ action: "send", reply: "你好呀" });
-    expect(
-      await resolveQQAgentReply({ initialReply: "", isFollowup: false, retryExplicitSkip })
-    ).toEqual({ action: "send", reply: "" });
-    expect(retries).toBe(0);
-  });
-
-  test("resolveQQAgentReply retries once on direct [SKIP] and suppresses if still skip/empty", async () => {
-    let retries = 0;
-    expect(
-      await resolveQQAgentReply({
-        initialReply: "[SKIP]",
-        isFollowup: false,
-        retryExplicitSkip: async () => {
-          retries += 1;
-          return "你好呀，很高兴认识你们～";
-        },
-      })
-    ).toEqual({ action: "send", reply: "你好呀，很高兴认识你们～" });
-    expect(retries).toBe(1);
-
-    expect(
-      await resolveQQAgentReply({
-        initialReply: "[skip]!",
-        isFollowup: false,
-        retryExplicitSkip: async () => "[SKIP]",
-      })
-    ).toEqual({ action: "suppress_explicit_skip" });
-
-    expect(
-      await resolveQQAgentReply({
-        initialReply: "[SKIP]",
-        isFollowup: false,
-        retryExplicitSkip: async () => "   ",
-      })
-    ).toEqual({ action: "suppress_explicit_skip" });
   });
 });

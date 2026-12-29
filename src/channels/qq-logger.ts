@@ -74,7 +74,7 @@ export type QQLogEvent =
       type: "interject_decision";
       label: string;
       groupKey: string;
-      action: "trigger_name" | "trigger_followup" | "skip" | "skip_model" | "pause";
+      action: "trigger_name" | "trigger_followup" | "trigger_ambient" | "skip" | "pause";
       reason: string;
     }
   | {
