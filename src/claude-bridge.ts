@@ -232,6 +232,10 @@ export class ClaudeBridge implements AgentBridge {
       return Promise.reject(new TaskAbortedError());
     }
 
+    if (options.ephemeral) {
+      return this.run(sessionId, prompt, options);
+    }
+
     const prev = this.queues.get(sessionId) ?? Promise.resolve();
     const task = prev
       .catch(() => undefined)
@@ -254,11 +258,18 @@ export class ClaudeBridge implements AgentBridge {
       throw new TaskAbortedError();
     }
 
-    let entry = this.sessions.get(sessionId);
-    if (!entry) {
+    let entry: SessionEntry;
+    if (options.ephemeral) {
       entry = { uuid: randomUUID(), initialized: false };
-      this.sessions.set(sessionId, entry);
-      this.saveSessions();
+    } else {
+      const existing = this.sessions.get(sessionId);
+      if (existing) {
+        entry = existing;
+      } else {
+        entry = { uuid: randomUUID(), initialized: false };
+        this.sessions.set(sessionId, entry);
+        this.saveSessions();
+      }
     }
 
     const args = ["--print"];
@@ -343,7 +354,7 @@ export class ClaudeBridge implements AgentBridge {
         throw new Error(`claude CLI failed (${exitCode}): ${detail}`);
       }
 
-      if (!entry.initialized) {
+      if (!options.ephemeral && !entry.initialized) {
         entry.initialized = true;
         this.saveSessions();
       }

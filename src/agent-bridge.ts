@@ -25,6 +25,7 @@ export interface AgentAskOptions {
   images?: string[];
   signal?: AbortSignal;
   actor?: AgentActorContext;
+  ephemeral?: boolean;
 }
 
 export interface AgentBridge {

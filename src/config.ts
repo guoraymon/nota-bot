@@ -1,6 +1,7 @@
 import type { ClaudeBridgeOptions } from "./claude-bridge";
 import type { PiBridgeOptions } from "./pi-bridge";
 import type { SafetyConfig } from "./safety";
+import type { ConfigScheduledJobSpec } from "./scheduler/types";
 
 export type AgentType = "pi" | "claude";
 export type ChannelType = "qq" | "dingtalk";
@@ -32,6 +33,7 @@ export interface AppConfig {
   safety?: SafetyConfig;
   allowedPaths?: string[];
   admin?: AdminConfig;
+  schedules?: ConfigScheduledJobSpec[];
 }
 
 export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./config.json"): Promise<AppConfig> {
@@ -89,5 +91,6 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
           token: raw.admin.token,
         }
       : undefined,
+    schedules: Array.isArray(raw.schedules) ? raw.schedules : undefined,
   };
 }

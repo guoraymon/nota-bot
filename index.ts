@@ -4,6 +4,7 @@ import { AdminServer } from "./src/admin-server";
 import { isAbortError, type AgentBridge } from "./src/agent-bridge";
 import { ClaudeBridge } from "./src/claude-bridge";
 import { loadConfig, type ChannelConfig } from "./src/config";
+import { OutboundDeliveryRegistry } from "./src/delivery";
 import { startDingTalkBot } from "./src/dingtalk";
 import { HostToolServer, type McpToolDefinition } from "./src/mcp/host-tool-server";
 import { ScopedFsGuard } from "./src/mcp/scoped-fs";
@@ -12,8 +13,12 @@ import { createMemoryTools, inferMemoryContext, type MemoryTurnContext } from ".
 import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 import { SafetyGuard } from "./src/safety";
+import { Scheduler } from "./src/scheduler/scheduler";
+import { ScheduleStore } from "./src/scheduler/store";
+import type { DeliveryTarget } from "./src/scheduler/types";
 import { SessionHistoryReader } from "./src/session-history";
 import { StickerLibrary } from "./src/stickers";
+import { createCodeReviewHandler, validateCodeReviewConfig } from "./src/tasks/code-review";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
@@ -57,6 +62,15 @@ const joinPrompts = (...parts: Array<string | undefined>): string | undefined =>
 };
 
 const stoppers: Array<() => void | Promise<void>> = [];
+
+const deliveryRegistry = new OutboundDeliveryRegistry();
+const scheduleStore = new ScheduleStore();
+const scheduler = new Scheduler({
+  store: scheduleStore,
+  delivery: deliveryRegistry,
+});
+stoppers.push(() => scheduler.stop());
+stoppers.push(() => scheduleStore.close());
 
 const memoryStore = new MemoryStore();
 stoppers.push(() => memoryStore.close());
@@ -115,6 +129,7 @@ const HYBRID_SUBTASK_PROMPT = [
 ].join("\n");
 
 let agent: AgentBridge;
+let codeReviewClaude: ClaudeBridge | undefined;
 if (config.agent === "pi" && config.taskAgent === "claude") {
   const allowedPaths = config.allowedPaths ?? [];
   const claude = new ClaudeBridge({
@@ -132,6 +147,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     safety,
     workspacePrompt: HYBRID_SUBTASK_PROMPT,
   });
+  codeReviewClaude = claude;
 
   interface SessionTaskState {
     active?: {
@@ -330,7 +346,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   console.log(`Using PiBridge (main) -> ClaudeBridge (taskAgent MCP tool at ${mcpEndpoint.url})`);
 } else if (config.agent === "claude") {
   const allowedPaths = config.allowedPaths ?? [];
-  agent = new ClaudeBridge({
+  const claudeMain = new ClaudeBridge({
     bin: config.claude?.bin || process.env.CLAUDE_BIN,
     cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
     model: config.claude?.model || process.env.CLAUDE_MODEL,
@@ -346,6 +362,8 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     safety,
     workspacePrompt: allowedPaths.length > 0 ? CLAUDE_TOOL_BOUNDARY_PROMPT : undefined,
   });
+  agent = claudeMain;
+  codeReviewClaude = claudeMain;
   console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
 } else {
   const tools: McpToolDefinition[] = [...memoryTools];
@@ -394,7 +412,7 @@ async function startQQChannel(
   channel: ChannelConfig,
   label: string,
   systemPromptFile?: string
-): Promise<() => void | Promise<void>> {
+): Promise<{ stop: () => void | Promise<void>; sendProactive: (target: Extract<DeliveryTarget, { channel: "qq" }>, content: string) => Promise<void> }> {
   const bot = new QQBot({
     appId: channel.id,
     appSecret: channel.secret,
@@ -424,6 +442,13 @@ async function startQQChannel(
           channel: "qq",
           isGroup: false,
           userId: msg.author.id,
+          deliveryTarget: {
+            channel: "qq",
+            channelKey: label,
+            isGroup: false,
+            targetId: msg.author.id,
+            systemPromptFile,
+          },
         },
       });
       await bot.sendText(msg.replyTarget, reply);
@@ -435,7 +460,12 @@ async function startQQChannel(
 
   await bot.start();
   console.log(`[${label}] QQ channel started (C2C -> agent bridge).`);
-  return () => bot.stop();
+  return {
+    stop: () => bot.stop(),
+    sendProactive: async (target, content) => {
+      await bot.sendText({ scope: "c2c", targetId: target.targetId }, content);
+    },
+  };
 }
 
 for (const [idx, channel] of enabledChannels.entries()) {
@@ -448,18 +478,71 @@ for (const [idx, channel] of enabledChannels.entries()) {
   }
 
   if (channel.type === "qq") {
-    stoppers.push(await startQQChannel(channel, label, systemPromptFile));
+    const qq = await startQQChannel(channel, label, systemPromptFile);
+    deliveryRegistry.register("qq", label, {
+      send: (target, content) =>
+        qq.sendProactive(target as Extract<DeliveryTarget, { channel: "qq" }>, content),
+    });
+    stoppers.push(qq.stop);
   } else if (channel.type === "dingtalk") {
     const dingtalk = await startDingTalkBot({
       clientId: channel.id,
       clientSecret: channel.secret,
+      channelKey: label,
       agent,
       systemPromptFile,
       stickers,
     });
+    deliveryRegistry.register("dingtalk", label, {
+      send: (target, content) =>
+        dingtalk.sendProactive(
+          target as Extract<DeliveryTarget, { channel: "dingtalk" }>,
+          content
+        ),
+    });
     stoppers.push(() => dingtalk.stop());
   }
 }
+
+const codeReviewRepoPaths = (config.schedules ?? [])
+  .filter((s) => s.type === "code_review")
+  .map((s) => {
+    try {
+      return validateCodeReviewConfig(s.config).repoPath;
+    } catch {
+      return undefined;
+    }
+  })
+  .filter((p): p is string => Boolean(p));
+
+if (!codeReviewClaude && codeReviewRepoPaths.length > 0) {
+  codeReviewClaude = new ClaudeBridge({
+    bin: config.claude?.bin || process.env.CLAUDE_BIN,
+    cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
+    model: config.claude?.model || process.env.CLAUDE_MODEL,
+    contextFiles,
+    allowedPaths: Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths])),
+    allowedTools: config.claude?.allowedTools,
+    denyPatterns: config.claude?.denyPatterns,
+    timeoutMs:
+      config.claude?.timeoutMs ??
+      (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
+    maxTurns: config.claude?.maxTurns,
+    safety,
+    workspacePrompt: HYBRID_SUBTASK_PROMPT,
+  });
+}
+
+if (codeReviewClaude) {
+  scheduler.registerHandler(createCodeReviewHandler({ agent: codeReviewClaude }));
+}
+
+if (config.schedules && config.schedules.length > 0) {
+  scheduleStore.syncConfigJobs(config.schedules);
+  console.log(`Synced ${config.schedules.length} config schedule(s).`);
+}
+scheduler.start();
+console.log("Scheduler started.");
 
 const shutdown = async () => {
   console.log("Shutting down channels...");

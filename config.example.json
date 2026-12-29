@@ -45,5 +45,35 @@
     "host": "127.0.0.1",
     "port": 3789,
     "token": ""
-  }
+  },
+  "schedules": [
+    {
+      "id": "daily-backend-review",
+      "name": "每日后端代码审查",
+      "enabled": false,
+      "type": "code_review",
+      "schedule": {
+        "type": "cron",
+        "expr": "30 9 * * *",
+        "timezone": "Asia/Shanghai"
+      },
+      "timeoutMs": 600000,
+      "targets": [
+        {
+          "channel": "dingtalk",
+          "channelKey": "dingtalk-main",
+          "isGroup": true,
+          "conversationId": "your_open_conversation_id"
+        }
+      ],
+      "config": {
+        "repoName": "backend",
+        "repoPath": "/path/to/your/backend",
+        "remote": "origin",
+        "branch": "main",
+        "rangeMode": "watermark",
+        "notifyOnEmpty": false
+      }
+    }
+  ]
 }
