@@ -1,7 +1,8 @@
 import { resolve } from "node:path";
 import type { AgentBridge } from "../agent-bridge";
-import { DEFAULT_TIMEZONE } from "../scheduler/rules";
-import type { TaskExecutionContext, TaskExecutionResult, TaskHandler } from "../scheduler/types";
+import type { McpToolDefinition } from "../mcp/host-tool-server";
+import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_TIMEZONE } from "../scheduler/rules";
+import type { ScheduledJob, ScheduledRun, TaskExecutionContext, TaskExecutionResult, TaskHandler } from "../scheduler/types";
 
 export interface CodeReviewTaskConfig {
   readonly repoName: string;
@@ -537,6 +538,203 @@ export function createCodeReviewHandler(options: CodeReviewHandlerOptions): Task
         output,
         summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交`,
       };
+    },
+  };
+}
+
+export interface CodeReviewToolTarget {
+  readonly id: string;
+  readonly name: string;
+  readonly config: CodeReviewTaskConfig;
+  readonly timeZone?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface CodeReviewToolOptions {
+  readonly agent: AgentBridge;
+  readonly targets: readonly CodeReviewToolTarget[];
+  readonly clock?: () => number;
+  readonly skipFetch?: boolean;
+}
+
+function matchReviewTarget(
+  targets: readonly CodeReviewToolTarget[],
+  query?: string
+): CodeReviewToolTarget | undefined {
+  const q = query?.trim().toLowerCase();
+  if (!q) {
+    return targets.length === 1 ? targets[0] : undefined;
+  }
+  const exact = targets.find(
+    (t) =>
+      t.id.toLowerCase() === q ||
+      t.config.repoName.toLowerCase() === q ||
+      t.name.toLowerCase() === q
+  );
+  if (exact) return exact;
+  return targets.find(
+    (t) =>
+      t.id.toLowerCase().includes(q) ||
+      t.config.repoName.toLowerCase().includes(q) ||
+      t.name.toLowerCase().includes(q)
+  );
+}
+
+/**
+ * Create an async chat MCP tool (`run_code_review`) that invokes the same deterministic
+ * `code_review` pipeline on demand without touching scheduled job watermarks.
+ */
+export function createCodeReviewTool(options: CodeReviewToolOptions): McpToolDefinition {
+  const clock = options.clock ?? (() => Date.now());
+  const activeRuns = new Set<string>();
+  const repoSummary = options.targets
+    .map((t) => `"${t.config.repoName}" (id: ${t.id})`)
+    .join(", ");
+
+  return {
+    name: "run_code_review",
+    scopes: ["chat"],
+    description:
+      `Submit an on-demand read-only code review for critical production defects in a configured backend repository. Available repositories: ${repoSummary}. Automatically fetches the remote branch and runs in the background without modifying scheduled job watermarks. Defaults to yesterday's commits when neither date nor range is provided.`,
+    inputSchema: {
+      type: "object",
+      properties: {
+        repo: {
+          type: "string",
+          description: `Repository name or id to review (${options.targets.map((t) => t.config.repoName).join(" / ")}). Optional if only one repository is configured.`,
+        },
+        date: {
+          type: "string",
+          description: "Optional calendar date in YYYY-MM-DD format (e.g. 2026-12-28). Defaults to yesterday.",
+        },
+        range: {
+          type: "string",
+          description: "Optional git commit range (e.g. origin/main~5..origin/main) or single commit hash.",
+        },
+      },
+      additionalProperties: false,
+    },
+    handler: (args, turnCtx) => {
+      if (!turnCtx?.onProgress) {
+        return "当前会话不支持异步推送结果，无法发起后台代码审查。";
+      }
+
+      const repoArg = typeof args.repo === "string" ? args.repo : undefined;
+      const target = matchReviewTarget(options.targets, repoArg);
+      if (!target) {
+        const available = options.targets.map((t) => `${t.config.repoName} (${t.id})`).join("、");
+        return repoArg
+          ? `未找到匹配的代码审查仓库「${repoArg}」。可选仓库：${available}`
+          : `请指定要审查的仓库。可选仓库：${available}`;
+      }
+
+      const timeZone = target.timeZone ?? DEFAULT_TIMEZONE;
+      const rawRange = typeof args.range === "string" && args.range.trim() ? args.range.trim() : undefined;
+      const rawDate = typeof args.date === "string" && args.date.trim() ? args.date.trim() : undefined;
+      let effectiveDate = rawDate;
+      let rangeLabel: string;
+
+      if (rawRange) {
+        rangeLabel = rawRange;
+      } else {
+        try {
+          const win = rawDate
+            ? getDateWindow(rawDate, timeZone)
+            : getYesterdayWindow(clock(), timeZone);
+          effectiveDate = win.label;
+          rangeLabel = win.label;
+        } catch (err) {
+          return `参数错误：${err instanceof Error ? err.message : String(err)}`;
+        }
+      }
+
+      const runKey = `${turnCtx.sessionId}:${target.id}`;
+      if (activeRuns.has(runKey)) {
+        return `「${target.config.repoName}」当前已有一项代码审查在后台运行中，请等待完成后再发起。`;
+      }
+      activeRuns.add(runKey);
+
+      const onProgress = turnCtx.onProgress;
+      const timeoutMs = target.timeoutMs ?? DEFAULT_JOB_TIMEOUT_MS;
+      const controller = new AbortController();
+      let timedOut = false;
+      const timer =
+        timeoutMs > 0
+          ? setTimeout(() => {
+              timedOut = true;
+              controller.abort();
+            }, timeoutMs)
+          : undefined;
+
+      const fakeJob: ScheduledJob = {
+        id: target.id,
+        name: target.name,
+        source: "config",
+        taskType: "code_review",
+        taskConfig: {},
+        targets: [],
+        schedule: { type: "cron", expr: "30 9 * * *", timezone: timeZone },
+        timeoutMs,
+        state: "active",
+        consecutiveFailures: 0,
+        createdAt: clock(),
+        updatedAt: clock(),
+      };
+      const fakeRun: ScheduledRun = {
+        id: `chat_${clock()}`,
+        jobId: target.id,
+        trigger: "manual",
+        scheduledAt: clock(),
+        status: "running",
+      };
+      const execCtx: TaskExecutionContext = {
+        job: fakeJob,
+        run: fakeRun,
+        signal: controller.signal,
+        getState: () => undefined,
+        setState: () => {
+          // On-demand chat review never modifies scheduled job watermarks.
+        },
+      };
+
+      const handler = createCodeReviewHandler({
+        agent: options.agent,
+        clock: options.clock,
+        skipFetch: options.skipFetch,
+        date: rawRange ? undefined : effectiveDate,
+        range: rawRange,
+      });
+
+      void handler
+        .execute(target.config, execCtx)
+        .then(async (result) => {
+          if (result.silent || !result.output) {
+            await onProgress(
+              `✅ ${result.summary ?? `${target.config.repoName} (${rangeLabel}): 未发现严重问题`}`
+            );
+            return;
+          }
+          await onProgress(result.output);
+        })
+        .catch(async (err) => {
+          const reason = timedOut
+            ? `执行超时（超过 ${Math.round(timeoutMs / 1000)} 秒）`
+            : err instanceof Error
+              ? err.message
+              : String(err);
+          console.error(`[CodeReviewTool] failed for ${target.id} (${rangeLabel}):`, err);
+          try {
+            await onProgress(`⚠️ 代码审查「${target.config.repoName} (${rangeLabel})」失败：${reason}`);
+          } catch (notifyErr) {
+            console.error(`[CodeReviewTool] failed to notify error for ${target.id}:`, notifyErr);
+          }
+        })
+        .finally(() => {
+          if (timer) clearTimeout(timer);
+          activeRuns.delete(runKey);
+        });
+
+      return `已受理：正在后台拉取并审查「${target.config.repoName}」(${rangeLabel}) 的提交是否存在严重缺陷，完成后会直接推送结果。请先简短告知用户正在审查中。`;
     },
   };
 }

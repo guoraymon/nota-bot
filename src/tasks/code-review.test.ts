@@ -7,6 +7,7 @@ import type { ScheduledJob, ScheduledRun, TaskExecutionContext } from "../schedu
 import {
   buildCodeReviewPrompt,
   createCodeReviewHandler,
+  createCodeReviewTool,
   prepareCodeReviewData,
   validateCodeReviewConfig,
 } from "./code-review";
@@ -252,4 +253,66 @@ describe("code_review task handler", () => {
       repos.cleanup();
     }
   });
+
+  test("run_code_review tool validates input, hides local paths, and pushes results asynchronously", async () => {
+    const repos = setupTempGitRepos();
+    try {
+      const cfg = validateCodeReviewConfig({
+        repoName: "demo-backend",
+        repoPath: repos.workDir,
+        branch: "main",
+      });
+      const sha2 = repos.pushCommit("risk.ts", "export const x = 1;\n", "feat: risky change");
+
+      let mockReply = "### 严重缺陷\n- **位置**：`risk.ts`";
+      const mockAgent: AgentBridge = {
+        async ask() {
+          return mockReply;
+        },
+      };
+
+      const tool = createCodeReviewTool({
+        agent: mockAgent,
+        targets: [{ id: "daily-demo", name: "Demo Review", config: cfg, timeZone: "Asia/Shanghai" }],
+      });
+
+      // Tool description must not leak absolute repo paths.
+      expect(tool.description).toContain("demo-backend");
+      expect(tool.description).not.toContain(repos.workDir);
+
+      const messages: string[] = [];
+      const turnCtx = {
+        turnId: "t1",
+        scope: "chat" as const,
+        sessionId: "dingtalk-group-1",
+        onProgress: async (text: string) => {
+          messages.push(text);
+        },
+      };
+
+      // Invalid repo / date fail synchronously.
+      expect(await tool.handler({ repo: "unknown" }, turnCtx)).toContain("未找到");
+      expect(await tool.handler({ date: "bad-date" }, turnCtx)).toContain("参数错误");
+
+      // Valid invocation returns immediately and pushes finding via onProgress.
+      const ack = await tool.handler({ repo: "demo-backend", range: `${repos.initialSha}..${sha2}` }, turnCtx);
+      expect(ack).toContain("已受理");
+      for (let i = 0; i < 100 && messages.length === 0; i++) {
+        await Bun.sleep(30);
+      }
+      expect(messages).toHaveLength(1);
+      expect(messages[0]).toContain("严重缺陷");
+
+      // Clean review notifies user explicitly instead of staying silent on manual request.
+      mockReply = "NO_CRITICAL_ISSUES";
+      await tool.handler({ repo: "daily-demo", range: `${repos.initialSha}..${sha2}` }, turnCtx);
+      for (let i = 0; i < 100 && messages.length < 2; i++) {
+        await Bun.sleep(30);
+      }
+      expect(messages).toHaveLength(2);
+      expect(messages[1]).toContain("未发现严重问题");
+    } finally {
+      repos.cleanup();
+    }
+  }, 15_000);
 });

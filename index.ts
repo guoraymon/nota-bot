@@ -20,7 +20,12 @@ import { createScheduleTools } from "./src/scheduler/tools";
 import type { DeliveryTarget } from "./src/scheduler/types";
 import { SessionHistoryReader } from "./src/session-history";
 import { StickerLibrary } from "./src/stickers";
-import { createCodeReviewHandler, validateCodeReviewConfig } from "./src/tasks/code-review";
+import {
+  createCodeReviewHandler,
+  createCodeReviewTool,
+  validateCodeReviewConfig,
+  type CodeReviewToolTarget,
+} from "./src/tasks/code-review";
 import { createPromptTaskHandler } from "./src/tasks/prompt";
 
 const config = await loadConfig();
@@ -123,10 +128,11 @@ const HYBRID_MAIN_PROMPT = [
 ].join("\n");
 
 const SCHEDULE_TOOLS_PROMPT = [
-  "## 定时任务工具说明",
+  "## 定时任务与代码审查工具说明",
   "当用户要求定时提醒或周期播报时，可使用 `schedule_create` / `schedule_list` / `schedule_update` / `schedule_delete` / `schedule_run` 管理当前会话的定时任务。",
   "创建定时任务时，`prompt` 必须自包含（运行时没有聊天历史）；创建成功后务必用自然语言向用户复述任务内容、执行时间与时区。",
   "修改或删除任务前先调用 `schedule_list` 确认任务 ID，不要猜测。",
+  "当用户要求审查某个已配置仓库前一天、指定日期或指定范围的提交是否有严重问题时，优先调用 `run_code_review`（会先 fetch 远端分支并用严格事故拦截标准只读审查，查完直接推送结果）；不要用 `ask_code_assistant` 代替。",
 ].join("\n");
 
 const HYBRID_SUBTASK_PROMPT = [
@@ -140,10 +146,27 @@ const HYBRID_SUBTASK_PROMPT = [
   CLAUDE_TOOL_BOUNDARY_PROMPT,
 ].join("\n");
 
+const codeReviewTargets: CodeReviewToolTarget[] = [];
+for (const s of config.schedules ?? []) {
+  if (s.type !== "code_review") continue;
+  try {
+    codeReviewTargets.push({
+      id: s.id,
+      name: s.name,
+      config: validateCodeReviewConfig(s.config),
+      timeZone: s.schedule.type === "cron" ? s.schedule.timezone : undefined,
+      timeoutMs: s.timeoutMs,
+    });
+  } catch (err) {
+    console.warn(`[CodeReview] skipped invalid schedule "${s.id}":`, err);
+  }
+}
+
 let agent: AgentBridge;
 let codeReviewClaude: ClaudeBridge | undefined;
+const codeReviewRepoPaths = codeReviewTargets.map((t) => t.config.repoPath);
 if (config.agent === "pi" && config.taskAgent === "claude") {
-  const allowedPaths = config.allowedPaths ?? [];
+  const allowedPaths = Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths]));
   const claude = new ClaudeBridge({
     bin: config.claude?.bin || process.env.CLAUDE_BIN,
     cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
@@ -314,6 +337,9 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     },
     ...memoryTools,
     ...scheduleTools,
+    ...(codeReviewTargets.length > 0
+      ? [createCodeReviewTool({ agent: claude, targets: codeReviewTargets })]
+      : []),
   ]);
   const mcpEndpoint = toolServer.start();
   stoppers.push(() => toolServer.stop());
@@ -389,7 +415,30 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   scheduler.registerHandler(createPromptTaskHandler({ agent: claudeMain, safety }));
   console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
 } else {
-  const tools: McpToolDefinition[] = [...memoryTools, ...scheduleTools];
+  if (!codeReviewClaude && codeReviewRepoPaths.length > 0) {
+    codeReviewClaude = new ClaudeBridge({
+      bin: config.claude?.bin || process.env.CLAUDE_BIN,
+      cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
+      model: config.claude?.model || process.env.CLAUDE_MODEL,
+      contextFiles,
+      allowedPaths: Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths])),
+      allowedTools: config.claude?.allowedTools,
+      denyPatterns: config.claude?.denyPatterns,
+      timeoutMs:
+        config.claude?.timeoutMs ??
+        (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
+      maxTurns: config.claude?.maxTurns,
+      safety,
+      workspacePrompt: HYBRID_SUBTASK_PROMPT,
+    });
+  }
+  const tools: McpToolDefinition[] = [
+    ...memoryTools,
+    ...scheduleTools,
+    ...(codeReviewClaude && codeReviewTargets.length > 0
+      ? [createCodeReviewTool({ agent: codeReviewClaude, targets: codeReviewTargets })]
+      : []),
+  ];
   let workspacePrompt: string | undefined;
   if (config.allowedPaths && config.allowedPaths.length > 0) {
     const fsGuard = new ScopedFsGuard(config.allowedPaths);
@@ -534,35 +583,6 @@ for (const [idx, channel] of enabledChannels.entries()) {
     });
     stoppers.push(() => dingtalk.stop());
   }
-}
-
-const codeReviewRepoPaths = (config.schedules ?? [])
-  .filter((s) => s.type === "code_review")
-  .map((s) => {
-    try {
-      return validateCodeReviewConfig(s.config).repoPath;
-    } catch {
-      return undefined;
-    }
-  })
-  .filter((p): p is string => Boolean(p));
-
-if (!codeReviewClaude && codeReviewRepoPaths.length > 0) {
-  codeReviewClaude = new ClaudeBridge({
-    bin: config.claude?.bin || process.env.CLAUDE_BIN,
-    cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
-    model: config.claude?.model || process.env.CLAUDE_MODEL,
-    contextFiles,
-    allowedPaths: Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths])),
-    allowedTools: config.claude?.allowedTools,
-    denyPatterns: config.claude?.denyPatterns,
-    timeoutMs:
-      config.claude?.timeoutMs ??
-      (process.env.CLAUDE_TIMEOUT_MS ? Number(process.env.CLAUDE_TIMEOUT_MS) : undefined),
-    maxTurns: config.claude?.maxTurns,
-    safety,
-    workspacePrompt: HYBRID_SUBTASK_PROMPT,
-  });
 }
 
 if (codeReviewClaude) {
