@@ -202,4 +202,58 @@ describe("createTaskAgentController", () => {
     expect(records[1]?.findingsLength).toBe(findings.length);
     expect(typeof records[1]?.durationMs).toBe("number");
   });
+
+  it("reports missing context when continue=true has no prior completed task", async () => {
+    const logDir = makeTempDir();
+    const stubAgent: AgentBridge = {
+      ask: () => Promise.resolve("fresh result"),
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+
+    const ack = await askTool.handler(
+      { question: "follow up", continue: true },
+      { turnId: "t6", scope: "chat", sessionId: "qq-group-no-prev" }
+    );
+    expect(ack).toContain("未找到可续接的上次查询上下文");
+
+    await waitFor(() => readJsonl(logDir).length === 2);
+    const records = readJsonl(logDir);
+    expect(records[0]?.requestedContinue).toBe(true);
+    expect(records[0]?.resumed).toBe(false);
+  });
+
+  it("resumes the previous completed task session when continue=true", async () => {
+    const logDir = makeTempDir();
+    const seenTaskIds: string[] = [];
+    const stubAgent: AgentBridge = {
+      ask: (taskId) => {
+        seenTaskIds.push(taskId);
+        return Promise.resolve("ok");
+      },
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+
+    const firstAck = await askTool.handler(
+      { question: "initial query" },
+      { turnId: "t7", scope: "chat", sessionId: "qq-group-resume" }
+    );
+    expect(firstAck).toStartWith("已受理：");
+    await waitFor(() => readJsonl(logDir).length === 2);
+
+    const secondAck = await askTool.handler(
+      { question: "follow up", continue: true },
+      { turnId: "t8", scope: "chat", sessionId: "qq-group-resume" }
+    );
+    expect(secondAck).toStartWith("已受理：");
+    await waitFor(() => readJsonl(logDir).length === 4);
+
+    expect(seenTaskIds).toHaveLength(2);
+    expect(seenTaskIds[1]).toBe(seenTaskIds[0]);
+
+    const records = readJsonl(logDir);
+    expect(records[2]?.requestedContinue).toBe(true);
+    expect(records[2]?.resumed).toBe(true);
+  });
 });

@@ -37,6 +37,7 @@ type TaskAgentLogEvent =
       taskId: string;
       sessionId: string;
       resumed: boolean;
+      requestedContinue: boolean;
       replacedPrevious: boolean;
       questionPreview: string;
     }
@@ -244,6 +245,7 @@ export function createTaskAgentController(
           taskId: taskSessionId,
           sessionId: chatSessionId,
           resumed,
+          requestedContinue: shouldContinue,
           replacedPrevious: cancelledPrevious,
           questionPreview: question.slice(0, 200),
         });
@@ -329,7 +331,11 @@ export function createTaskAgentController(
             }
           });
 
-        const prefix = cancelledPrevious ? "已中断上一个未完成的查询并重新受理" : "已受理";
+        const prefix = cancelledPrevious
+          ? "已中断上一个未完成的查询并重新受理"
+          : shouldContinue && !resumed
+            ? "未找到可续接的上次查询上下文，已按新查询受理"
+            : "已受理";
         return `${prefix}：后台代码助手已开始查阅，查完后会自动推送给你整理回复。请先用简短自然的角色口吻告知用户正在查询中。`;
       },
     },

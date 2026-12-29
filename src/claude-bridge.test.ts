@@ -190,4 +190,29 @@ describe("ClaudeBridge TaskExecutionError classification", () => {
     expect(caught).toBeInstanceOf(TaskExecutionError);
     expect((caught as TaskExecutionError).kind).toBe("cli_error");
   });
+
+  it("includes read-only git -C patterns in default --allowedTools", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-args",
+      `process.stdout.write(process.argv.slice(2).join("\\n"));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    const output = await bridge.ask("s-args", "check args");
+    const args = output.split(/\r?\n/);
+    const idx = args.indexOf("--allowedTools");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    const allowed = args[idx + 1] ?? "";
+    for (const pattern of [
+      "Bash(git -C * status*)",
+      "Bash(git -C * log*)",
+      "Bash(git -C * diff*)",
+      "Bash(git -C * show*)",
+      "Bash(git -C * branch*)",
+    ]) {
+      expect(allowed).toContain(pattern);
+    }
+  });
 });

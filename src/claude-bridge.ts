@@ -39,6 +39,11 @@ const DEFAULT_ALLOWED_TOOLS = [
   "Bash(git diff:*)",
   "Bash(git show:*)",
   "Bash(git branch:*)",
+  "Bash(git -C * status*)",
+  "Bash(git -C * log*)",
+  "Bash(git -C * diff*)",
+  "Bash(git -C * show*)",
+  "Bash(git -C * branch*)",
 ] as const;
 
 const DEFAULT_DENY_PATH_PATTERNS = [
