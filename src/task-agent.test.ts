@@ -383,8 +383,14 @@ describe("createTaskAgentController", () => {
     );
 
     await waitFor(() => seenPrompts.length === 3);
-    expect(seenPrompts[0]).toBe("[来源群聊: 项目研发群]\n\ncheck formula");
-    expect(seenPrompts[1]).toBe("check formula without group");
-    expect(seenPrompts[2]).toBe("check formula no actor");
+    expect(seenPrompts[0]).toStartWith("[来源群聊: 项目研发群]\n\ncheck formula\n\n[核查提示：");
+    expect(seenPrompts[1]).toStartWith("check formula without group\n\n[核查提示：");
+    expect(seenPrompts[2]).toStartWith("check formula no actor\n\n[核查提示：");
+
+    const records = readJsonl(logDir);
+    const started = records.filter((r) => r.type === "started");
+    expect(started[0]?.questionPreview).toBe("check formula");
+    expect(started[1]?.questionPreview).toBe("check formula without group");
+    expect(started[2]?.questionPreview).toBe("check formula no actor");
   });
 });

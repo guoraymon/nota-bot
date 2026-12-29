@@ -144,6 +144,9 @@ function createTaskAgentLogger(
   };
 }
 
+const TASK_SCOPE_REMINDER =
+  "[核查提示：若问题涉及界面/前端渲染异常（如 undefined、NaN、占位符未替换、弹窗/排版表现）而当前授权目录不含对应前端/客户端源码，在服务端代码、语言包与配置中定向核查确认无相关拼接逻辑后请立即停止搜索，直接回复属于前端/客户端问题需前端排查，并附上已核对范围及相关接口/字段线索。]";
+
 function formatTaskFailureReply(kind: TaskFailureKind): string {
   switch (kind) {
     case "max_turns":
@@ -304,7 +307,8 @@ export function createTaskAgentController(
         );
 
         const groupName = turnCtx?.actor?.groupName?.trim();
-        const taskPrompt = groupName ? `[来源群聊: ${groupName}]\n\n${question}` : question;
+        const basePrompt = groupName ? `[来源群聊: ${groupName}]\n\n${question}` : question;
+        const taskPrompt = `${basePrompt}\n\n${TASK_SCOPE_REMINDER}`;
 
         // Run task agent in the background so pi's MCP call never hits the 60s tool timeout.
         void taskAgent

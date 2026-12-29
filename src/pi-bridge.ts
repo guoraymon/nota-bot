@@ -37,6 +37,11 @@ const DEFAULT_VISION_PROMPT = [
   "只陈述画面中直接可见的事实，不要臆测看不清的内容，不要替界面元素做主观业务定性或脑补因果结论，也不要寒暄。",
 ].join("\n");
 
+const VISION_PROMPT_HASH = createHash("sha256")
+  .update(DEFAULT_VISION_PROMPT)
+  .digest("hex")
+  .slice(0, 12);
+
 export class PiBridge implements AgentBridge {
   private readonly bin: string;
   private readonly cwd: string;
@@ -120,9 +125,10 @@ export class PiBridge implements AgentBridge {
   }
 
   private hashImages(images: string[]): string {
-    return images
+    const fileHashes = images
       .map((imgPath) => createHash("sha256").update(readFileSync(imgPath)).digest("hex"))
       .join(",");
+    return `v1:${VISION_PROMPT_HASH}:${fileHashes}`;
   }
 
   private loadSessionEpochs(): void {
