@@ -3,6 +3,7 @@ import { resolve } from "node:path";
 import { AdminServer } from "./src/admin-server";
 import type { AgentBridge } from "./src/agent-bridge";
 import { startQQChannel } from "./src/channels/qq";
+import { createChangelogTool } from "./src/changelog";
 import { ClaudeBridge } from "./src/claude-bridge";
 import { loadConfig } from "./src/config";
 import { OutboundDeliveryRegistry } from "./src/delivery";
@@ -15,6 +16,7 @@ import { createMemoryTools, inferMemoryContext } from "./src/memory/tools";
 import { resolvePersona } from "./src/persona";
 import { PiBridge } from "./src/pi-bridge";
 import {
+  CHANGELOG_TOOL_PROMPT,
   CHAT_CONVENTIONS_PROMPT,
   CLAUDE_TOOL_BOUNDARY_PROMPT,
   HYBRID_MAIN_PROMPT,
@@ -92,6 +94,7 @@ stoppers.push(() => memoryStore.close());
 const memoryInjector = new MemorySnapshotInjector({ store: memoryStore });
 const memoryTools = createMemoryTools(memoryStore, () => undefined);
 const scheduleTools = createScheduleTools({ store: scheduleStore, scheduler, safety });
+const changelogTool = createChangelogTool();
 
 if (config.admin?.enabled) {
   const historyReader = new SessionHistoryReader({
@@ -196,6 +199,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     ...taskController.tools,
     ...memoryTools,
     ...scheduleTools,
+    changelogTool,
     ...(codeReviewTargets.length > 0
       ? [createCodeReviewTool({ agent: claude, targets: codeReviewTargets })]
       : []),
@@ -219,6 +223,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       HYBRID_MAIN_PROMPT,
       SCHEDULE_TOOLS_PROMPT,
       MEMORY_TOOLS_PROMPT,
+      CHANGELOG_TOOL_PROMPT,
       stickerPrompt
     ),
   });
@@ -270,6 +275,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   const tools: McpToolDefinition[] = [
     ...memoryTools,
     ...scheduleTools,
+    changelogTool,
     ...(codeReviewClaude && codeReviewTargets.length > 0
       ? [createCodeReviewTool({ agent: codeReviewClaude, targets: codeReviewTargets })]
       : []),
@@ -302,6 +308,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       workspacePrompt,
       SCHEDULE_TOOLS_PROMPT,
       MEMORY_TOOLS_PROMPT,
+      CHANGELOG_TOOL_PROMPT,
       stickerPrompt
     ),
   });

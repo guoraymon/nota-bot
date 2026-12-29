@@ -405,7 +405,7 @@ export class PiBridge implements AgentBridge {
       const reply = stdout.trim() || "(空回复)";
       if (/<\s*[|｜]\s*[|｜]?\s*DSML/i.test(reply)) {
         console.warn(`[PiBridge] suppressed leaked tool markup for ${sessionId}`);
-        return "目前只能查看已授权的项目代码目录，无法访问其他本地路径或执行命令。";
+        return "出于安全与权限限制，目前只开放了代码只读权限，不能直接修改文件或执行命令；不过我可以帮你查代码、定位原因并整理好修复方案，需要的话直接告诉我具体问题就好。";
       }
       const outbound = this.safety?.checkOutbound(reply);
       if (outbound && !outbound.allowed) {
