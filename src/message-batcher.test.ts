@@ -3,31 +3,91 @@ import { mergeDingTalkBatch } from "./dingtalk-parser";
 import { MessageBatcher } from "./message-batcher";
 
 describe("MessageBatcher", () => {
-  it("merges burst messages for the same key and isolates different keys", async () => {
+  it("dispatches idle normal messages immediately without waiting for debounceMs", async () => {
     const flushed: Array<{ key: string; items: readonly string[] }> = [];
     const batcher = new MessageBatcher<string>({
-      debounceMs: 60,
-      maxWaitMs: 300,
+      debounceMs: 1500,
       onFlush: (key, items) => {
         flushed.push({ key, items });
       },
     });
 
-    batcher.push("g1::u1", "第一句");
-    await Bun.sleep(25);
-    batcher.push("g1::u2", "别人说的");
-    batcher.push("g1::u1", "第二句");
-
-    await Bun.sleep(100);
-    expect(flushed).toHaveLength(2);
-    const u1 = flushed.find((f) => f.key === "g1::u1");
-    const u2 = flushed.find((f) => f.key === "g1::u2");
-    expect(u1?.items).toEqual(["第一句", "第二句"]);
-    expect(u2?.items).toEqual(["别人说的"]);
+    const start = Date.now();
+    batcher.push("g1::u1", "你好");
+    await Bun.sleep(20);
+    expect(Date.now() - start).toBeLessThan(200);
+    expect(flushed).toEqual([{ key: "g1::u1", items: ["你好"] }]);
     batcher.stop();
   });
 
-  it("flushes immediately when maxItems is reached", async () => {
+  it("defers empty-text messages and merges immediately when follow-up text arrives", async () => {
+    const flushed: Array<{ key: string; items: readonly string[] }> = [];
+    const batcher = new MessageBatcher<string>({
+      debounceMs: 500,
+      maxWaitMs: 1000,
+      onFlush: (key, items) => {
+        flushed.push({ key, items });
+      },
+    });
+
+    batcher.push("g1::u1", "[image]", { defer: true });
+    await Bun.sleep(25);
+    expect(flushed).toHaveLength(0);
+    expect(batcher.pendingKeys).toBe(1);
+
+    // Follow-up text flushes both immediately without waiting for the 500ms timer.
+    batcher.push("g1::u1", "帮忙看看这张图");
+    await Bun.sleep(20);
+    expect(flushed).toEqual([{ key: "g1::u1", items: ["[image]", "帮忙看看这张图"] }]);
+    expect(batcher.pendingKeys).toBe(0);
+    batcher.stop();
+  });
+
+  it("coalesces burst messages while a flush is in flight and isolates other keys", async () => {
+    const flushed: Array<{ key: string; items: readonly string[] }> = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>((resolve) => {
+      releaseFirst = resolve;
+    });
+
+    const batcher = new MessageBatcher<string>({
+      debounceMs: 1500,
+      onFlush: async (key, items) => {
+        flushed.push({ key, items });
+        if (key === "g1::u1" && items[0] === "第一句") {
+          await firstGate;
+        }
+      },
+    });
+
+    batcher.push("g1::u1", "第一句");
+    await Bun.sleep(15);
+    expect(flushed).toEqual([{ key: "g1::u1", items: ["第一句"] }]);
+
+    // While u1 is busy, u2 still dispatches immediately, and u1's burst queues into one batch.
+    batcher.push("g1::u1", "补充1");
+    batcher.push("g1::u1", "补充2");
+    batcher.push("g1::u2", "别人的消息");
+    await Bun.sleep(20);
+
+    expect(flushed).toEqual([
+      { key: "g1::u1", items: ["第一句"] },
+      { key: "g1::u2", items: ["别人的消息"] },
+    ]);
+    expect(batcher.pendingKeys).toBe(1);
+
+    releaseFirst();
+    await Bun.sleep(25);
+    expect(flushed).toEqual([
+      { key: "g1::u1", items: ["第一句"] },
+      { key: "g1::u2", items: ["别人的消息"] },
+      { key: "g1::u1", items: ["补充1", "补充2"] },
+    ]);
+    expect(batcher.pendingKeys).toBe(0);
+    batcher.stop();
+  });
+
+  it("flushes deferred messages when maxItems is reached", async () => {
     const flushed: Array<readonly string[]> = [];
     const batcher = new MessageBatcher<string>({
       debounceMs: 500,
@@ -37,17 +97,17 @@ describe("MessageBatcher", () => {
       },
     });
 
-    batcher.push("k1", "a");
-    batcher.push("k1", "b");
+    batcher.push("k1", "a", { defer: true });
+    batcher.push("k1", "b", { defer: true });
     expect(batcher.pendingKeys).toBe(1);
-    batcher.push("k1", "c");
+    batcher.push("k1", "c", { defer: true });
     await Bun.sleep(20);
     expect(flushed).toEqual([["a", "b", "c"]]);
     expect(batcher.pendingKeys).toBe(0);
     batcher.stop();
   });
 
-  it("flushes when maxWaitMs cap is reached during continuous input", async () => {
+  it("flushes deferred messages when maxWaitMs cap is reached during continuous input", async () => {
     let fakeNow = 0;
     const flushed: Array<readonly string[]> = [];
     const batcher = new MessageBatcher<string>({
@@ -59,33 +119,47 @@ describe("MessageBatcher", () => {
       },
     });
 
-    batcher.push("k1", "1");
+    batcher.push("k1", "1", { defer: true });
     fakeNow = 40;
-    batcher.push("k1", "2");
+    batcher.push("k1", "2", { defer: true });
     fakeNow = 85;
-    batcher.push("k1", "3");
+    batcher.push("k1", "3", { defer: true });
     await Bun.sleep(20);
     expect(flushed).toEqual([["1", "2", "3"]]);
     batcher.stop();
   });
 
-  it("cancel discards buffered items and stop clears all pending timers", async () => {
+  it("cancel discards buffered items (idle and busy) and stop clears all pending timers", async () => {
     const flushed: Array<readonly string[]> = [];
+    let releaseBusy!: () => void;
+    const busyGate = new Promise<void>((resolve) => {
+      releaseBusy = resolve;
+    });
+
     const batcher = new MessageBatcher<string>({
       debounceMs: 60,
-      onFlush: (_key, items) => {
+      onFlush: async (key, items) => {
         flushed.push(items);
+        if (key === "busy") {
+          await busyGate;
+        }
       },
     });
 
-    batcher.push("k1", "stale");
-    const discarded = batcher.cancel("k1");
-    expect(discarded).toEqual(["stale"]);
+    batcher.push("k1", "stale", { defer: true });
+    expect(batcher.cancel("k1")).toEqual(["stale"]);
 
-    batcher.push("k2", "pending");
+    batcher.push("busy", "running");
+    await Bun.sleep(10);
+    batcher.push("busy", "queued-before-reset");
+    expect(batcher.cancel("busy")).toEqual(["queued-before-reset"]);
+    releaseBusy();
+    await Bun.sleep(20);
+
+    batcher.push("k2", "pending", { defer: true });
     batcher.stop();
     await Bun.sleep(100);
-    expect(flushed).toHaveLength(0);
+    expect(flushed).toEqual([["running"]]);
   });
 });
 

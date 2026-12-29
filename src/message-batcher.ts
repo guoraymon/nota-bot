@@ -1,9 +1,9 @@
 export interface MessageBatcherOptions<T> {
-  /** Delay after the last message before flushing (ms). Default: 1500. */
+  /** Delay after the last deferred message before flushing (ms). Default: 1500. */
   debounceMs?: number;
-  /** Maximum total wait from the first buffered message before forcing a flush (ms). Default: 5000. */
+  /** Maximum total wait from the first deferred message before forcing a flush (ms). Default: 5000. */
   maxWaitMs?: number;
-  /** Maximum number of buffered items before forcing a flush. Default: 8. */
+  /** Maximum number of buffered items before forcing a flush while idle. Default: 8. */
   maxItems?: number;
   /** Clock function (injectable for deterministic tests). */
   now?: () => number;
@@ -13,15 +13,28 @@ export interface MessageBatcherOptions<T> {
   onError?: (key: string, err: unknown) => void;
 }
 
+export interface MessageBatchPushOptions {
+  /**
+   * When true and the key is idle, wait up to `debounceMs` for follow-up messages
+   * (useful for pure images or bare @-mentions). When false (default), flush immediately
+   * if idle; if a flush for the same key is already running, items always coalesce until it finishes.
+   */
+  defer?: boolean;
+}
+
 interface BatchBucket<T> {
   items: T[];
-  firstAt: number;
+  firstAt?: number;
   timer?: ReturnType<typeof setTimeout>;
+  running: boolean;
 }
 
 /**
- * Per-key debounce batcher that merges burst messages (e.g. text + image or multi-line sends)
- * into a single agent turn without adding latency across unrelated senders or chats.
+ * Per-key hybrid batcher:
+ * - Idle normal messages (`defer: false`) dispatch immediately (0ms).
+ * - Idle deferred messages (`defer: true`, e.g. pure images or bare @-mentions) wait up to `debounceMs`;
+ *   a follow-up normal message immediately merges and flushes both together.
+ * - While an `onFlush` for the same key is running, subsequent messages coalesce into a single next batch.
  */
 export class MessageBatcher<T> {
   private readonly debounceMs: number;
@@ -31,6 +44,7 @@ export class MessageBatcher<T> {
   private readonly onFlush: (key: string, items: readonly T[]) => void | Promise<void>;
   private readonly onError?: (key: string, err: unknown) => void;
   private readonly buckets = new Map<string, BatchBucket<T>>();
+  private stopped = false;
 
   constructor(options: MessageBatcherOptions<T>) {
     this.debounceMs = Math.max(0, options.debounceMs ?? 1500);
@@ -41,21 +55,24 @@ export class MessageBatcher<T> {
     this.onError = options.onError;
   }
 
-  push(key: string, item: T): void {
-    if (this.debounceMs <= 0) {
-      this.emit(key, [item]);
-      return;
-    }
+  push(key: string, item: T, options?: MessageBatchPushOptions): void {
+    if (this.stopped) return;
 
     const now = this.now();
     let bucket = this.buckets.get(key);
     if (!bucket) {
-      bucket = { items: [], firstAt: now };
+      bucket = { items: [], firstAt: now, running: false };
       this.buckets.set(key, bucket);
+    } else if (bucket.firstAt === undefined) {
+      bucket.firstAt = now;
     }
     bucket.items.push(item);
 
-    if (bucket.items.length >= this.maxItems) {
+    if (bucket.running) {
+      return;
+    }
+
+    if (!options?.defer || this.debounceMs <= 0 || bucket.items.length >= this.maxItems) {
       this.flush(key);
       return;
     }
@@ -65,7 +82,8 @@ export class MessageBatcher<T> {
       bucket.timer = undefined;
     }
 
-    const remainingMaxWait = Math.max(0, this.maxWaitMs - (now - bucket.firstAt));
+    const firstAt = bucket.firstAt ?? now;
+    const remainingMaxWait = Math.max(0, this.maxWaitMs - (now - firstAt));
     const delay = Math.min(this.debounceMs, remainingMaxWait);
     if (delay <= 0) {
       this.flush(key);
@@ -79,40 +97,16 @@ export class MessageBatcher<T> {
 
   flush(key: string): void {
     const bucket = this.buckets.get(key);
-    if (!bucket) return;
+    if (!bucket || bucket.running || bucket.items.length === 0) return;
+
     if (bucket.timer) {
       clearTimeout(bucket.timer);
+      bucket.timer = undefined;
     }
-    this.buckets.delete(key);
-    if (bucket.items.length > 0) {
-      this.emit(key, bucket.items);
-    }
-  }
+    bucket.firstAt = undefined;
+    const items = bucket.items.splice(0);
+    bucket.running = true;
 
-  cancel(key: string): T[] {
-    const bucket = this.buckets.get(key);
-    if (!bucket) return [];
-    if (bucket.timer) {
-      clearTimeout(bucket.timer);
-    }
-    this.buckets.delete(key);
-    return bucket.items;
-  }
-
-  stop(): void {
-    for (const bucket of this.buckets.values()) {
-      if (bucket.timer) {
-        clearTimeout(bucket.timer);
-      }
-    }
-    this.buckets.clear();
-  }
-
-  get pendingKeys(): number {
-    return this.buckets.size;
-  }
-
-  private emit(key: string, items: readonly T[]): void {
     Promise.resolve()
       .then(() => this.onFlush(key, items))
       .catch((err) => {
@@ -121,6 +115,54 @@ export class MessageBatcher<T> {
         } else {
           console.error(`[MessageBatcher] flush failed for ${key}:`, err);
         }
+      })
+      .finally(() => {
+        bucket.running = false;
+        if (!this.stopped && bucket.items.length > 0) {
+          this.flush(key);
+        } else if (!bucket.timer && bucket.items.length === 0) {
+          this.buckets.delete(key);
+        }
       });
+  }
+
+  cancel(key: string): T[] {
+    const bucket = this.buckets.get(key);
+    if (!bucket) return [];
+    if (bucket.timer) {
+      clearTimeout(bucket.timer);
+      bucket.timer = undefined;
+    }
+    bucket.firstAt = undefined;
+    const discarded = bucket.items.splice(0);
+    if (!bucket.running) {
+      this.buckets.delete(key);
+    }
+    return discarded;
+  }
+
+  stop(): void {
+    this.stopped = true;
+    for (const [key, bucket] of this.buckets.entries()) {
+      if (bucket.timer) {
+        clearTimeout(bucket.timer);
+        bucket.timer = undefined;
+      }
+      bucket.firstAt = undefined;
+      bucket.items.length = 0;
+      if (!bucket.running) {
+        this.buckets.delete(key);
+      }
+    }
+  }
+
+  get pendingKeys(): number {
+    let count = 0;
+    for (const bucket of this.buckets.values()) {
+      if (bucket.items.length > 0) {
+        count++;
+      }
+    }
+    return count;
   }
 }

@@ -529,7 +529,8 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       return;
     }
 
-    batcher.push(batchKey, { parsed, meta });
+    const shouldDefer = !parsed.text.trim();
+    batcher.push(batchKey, { parsed, meta }, { defer: shouldDefer });
   });
 
   await client.connect();
