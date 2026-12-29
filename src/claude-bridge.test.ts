@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isAbortError, TaskExecutionError } from "./agent-bridge";
-import { ClaudeBridge } from "./claude-bridge";
+import { ClaudeBridge, deriveBuiltinTools } from "./claude-bridge";
 
 const tempDirs: string[] = [];
 
@@ -236,5 +236,50 @@ describe("ClaudeBridge TaskExecutionError classification", () => {
     expect(parsed.args[addDirIdx + 1]).toBe(dirname(resolve(imgPath)));
     expect(parsed.stdin).toContain("如与当前排查有关请使用 Read 工具查看原图细节后再回答（若包含无关表情包请忽略）");
     expect(parsed.stdin).toContain(resolve(imgPath));
+  });
+});
+
+describe("ClaudeBridge lean startup flags", () => {
+  it("derives unique built-in tool names from allowedTools rules", () => {
+    expect(
+      deriveBuiltinTools([
+        "Read",
+        "Grep",
+        "Glob",
+        "Bash(git log:*)",
+        "Bash(git -C * status*)",
+        "mcp__foo__bar",
+      ])
+    ).toEqual(["Read", "Grep", "Glob", "Bash"]);
+    expect(deriveBuiltinTools(["Read", "Grep", "Glob"])).toEqual(["Read", "Grep", "Glob"]);
+  });
+
+  it("passes isolation flags and scoped --tools for default, custom, and bare calls", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-lean-args",
+      `process.stdout.write(JSON.stringify(process.argv.slice(2)));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    const defaultArgs = JSON.parse(await bridge.ask("s-def", "hello")) as string[];
+    expect(defaultArgs).toContain("--disable-slash-commands");
+    expect(defaultArgs).toContain("--strict-mcp-config");
+    expect(defaultArgs[defaultArgs.indexOf("--setting-sources") + 1]).toBe("user");
+    expect(defaultArgs[defaultArgs.indexOf("--tools") + 1]).toBe("Read,Grep,Glob,Bash");
+
+    const customArgs = JSON.parse(
+      await bridge.ask("s-custom", "review", { allowedTools: ["Read", "Grep", "Glob"] })
+    ) as string[];
+    expect(customArgs[customArgs.indexOf("--tools") + 1]).toBe("Read,Grep,Glob");
+
+    const bareArgs = JSON.parse(await bridge.ask("s-bare", "judge", { bare: true })) as string[];
+    expect(bareArgs).toContain("--disable-slash-commands");
+    expect(bareArgs).toContain("--strict-mcp-config");
+    expect(bareArgs[bareArgs.indexOf("--setting-sources") + 1]).toBe("user");
+    const toolsIdx = bareArgs.indexOf("--tools");
+    expect(toolsIdx).toBeGreaterThanOrEqual(0);
+    expect(bareArgs[toolsIdx + 1]).toBe("");
   });
 });

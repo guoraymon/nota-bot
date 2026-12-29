@@ -71,6 +71,25 @@ const DEFAULT_DENY_TOOLS = [
 const MAX_TURNS_ERROR_RE = /reached max turns|max_turns_reached|error_max_turns/i;
 const MAX_TURNS_STDOUT_RE = /^Error:\s*Reached max turns\b/i;
 
+export function deriveBuiltinTools(allowedTools: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const result: string[] = [];
+  for (const raw of allowedTools) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("mcp__")) {
+      continue;
+    }
+    const parenIdx = trimmed.indexOf("(");
+    const base = (parenIdx >= 0 ? trimmed.slice(0, parenIdx) : trimmed).trim();
+    if (!base || seen.has(base)) {
+      continue;
+    }
+    seen.add(base);
+    result.push(base);
+  }
+  return result;
+}
+
 export class ClaudeBridge implements AgentBridge {
   private readonly bin: string;
   private readonly cwd: string;
@@ -284,7 +303,13 @@ export class ClaudeBridge implements AgentBridge {
       }
     }
 
-    const args = ["--print"];
+    const args = [
+      "--print",
+      "--disable-slash-commands",
+      "--strict-mcp-config",
+      "--setting-sources",
+      "user",
+    ];
     if (entry.initialized) {
       args.push("--resume", entry.uuid);
     } else {
@@ -311,6 +336,8 @@ export class ClaudeBridge implements AgentBridge {
       if (effectiveTools.length > 0) {
         args.push("--allowedTools", effectiveTools.join(","));
       }
+      const builtinTools = deriveBuiltinTools(effectiveTools);
+      args.push("--tools", builtinTools.join(","));
 
       const allowsBash = effectiveTools.some(
         (tool) => tool === "Bash" || tool.startsWith("Bash(")
@@ -320,6 +347,8 @@ export class ClaudeBridge implements AgentBridge {
       }
     } else {
       args.push(
+        "--tools",
+        "",
         "--disallowedTools",
         [...DEFAULT_DENY_TOOLS, "Read", "Grep", "Glob", "WebFetch", "WebSearch"].join(",")
       );
