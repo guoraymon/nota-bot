@@ -453,12 +453,17 @@ export class Scheduler {
       }
 
       const finalStatus = isSilent ? "silent" : "succeeded";
+      const runOutput = result.output?.trim()
+        ? result.output
+        : isSilent && result.summary?.trim()
+          ? result.summary.trim()
+          : undefined;
       const completedRun: ScheduledRun = {
         ...runningRun,
         finishedAt,
         status: finalStatus,
         silent: isSilent,
-        output: result.output ? truncate(result.output, MAX_OUTPUT_CHARS) : undefined,
+        output: runOutput ? truncate(runOutput, MAX_OUTPUT_CHARS) : undefined,
         error: deliveryError,
       };
       this.store.saveRun(completedRun);

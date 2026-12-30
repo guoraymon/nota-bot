@@ -15,6 +15,12 @@ import type { ScheduleStore } from "./store";
 import type { DeliveryTarget, ScheduledJob, ScheduleRule } from "./types";
 
 const MAX_ACTIVE_CHAT_JOBS_PER_SESSION = 10;
+const DEFAULT_HISTORY_LIMIT = 5;
+const MAX_HISTORY_LIMIT = 20;
+const SINGLE_RUN_MAX_OUTPUT_CHARS = 4000;
+const MULTI_RUN_TOTAL_OUTPUT_CHARS = 6000;
+const MIN_PER_RUN_OUTPUT_CHARS = 400;
+const MAX_MULTI_RUN_OUTPUT_CHARS = 1500;
 
 export interface ScheduleToolsOptions {
   readonly store: ScheduleStore;
@@ -71,6 +77,29 @@ function sameDeliveryTarget(a: DeliveryTarget, b: DeliveryTarget): boolean {
   }
   if (a.channel === "qq" && b.channel === "qq") {
     return Boolean(a.targetId && a.targetId === b.targetId);
+  }
+  return false;
+}
+
+function truncateText(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, maxChars)}\n...(已截断)`;
+}
+
+function formatDuration(ms: number): string {
+  if (ms < 1000) return `${Math.max(0, Math.round(ms))}ms`;
+  if (ms < 60_000) return `${(ms / 1000).toFixed(1)}s`;
+  return `${Math.floor(ms / 60_000)}m${Math.round((ms % 60_000) / 1000)}s`;
+}
+
+function isJobVisibleToSession(job: ScheduledJob, ctx: McpTurnContext): boolean {
+  if (job.sessionId === ctx.sessionId) return true;
+  if (
+    job.source === "config" &&
+    ctx.deliveryTarget &&
+    job.targets.some((t) => sameDeliveryTarget(t, ctx.deliveryTarget!))
+  ) {
+    return true;
   }
   return false;
 }
@@ -213,15 +242,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           .listJobs()
           .filter((j) => {
             if (!includeArchived && j.state === "archived") return false;
-            if (j.sessionId === ctx.sessionId) return true;
-            if (
-              j.source === "config" &&
-              ctx.deliveryTarget &&
-              j.targets.some((t) => sameDeliveryTarget(t, ctx.deliveryTarget!))
-            ) {
-              return true;
-            }
-            return false;
+            return isJobVisibleToSession(j, ctx);
           });
 
         if (jobs.length === 0) {
@@ -239,6 +260,96 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
             return `- (${j.id}) 「${j.name}」 [${meta}] ${formatScheduleRule(j.schedule)} | 下次：${nextStr} | 最近：${j.lastStatus ?? "未运行"}`;
           })
           .join("\n");
+      },
+    },
+    {
+      name: "schedule_history",
+      scopes: ["chat"],
+      annotations: { readOnlyHint: true },
+      description:
+        "Inspect recent execution history, output, and error details of a scheduled job visible to the current chat session (including archived one-shot jobs and read-only config jobs targeting this conversation). Call schedule_list first to confirm the exact job ID.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: {
+            type: "string",
+            description: "Job ID to inspect.",
+          },
+          limit: {
+            type: "number",
+            description: "Maximum number of recent runs to return (1-20, default 5).",
+          },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      handler: (args, ctx) => {
+        if (!ctx) {
+          return "当前缺少会话上下文，无法查询定时任务运行记录。";
+        }
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        if (!id) {
+          return "请提供定时任务 ID（可先调用 schedule_list 查询）。";
+        }
+        const job = options.store.getJob(id);
+        if (!job || !isJobVisibleToSession(job, ctx)) {
+          return `未找到当前会话的定时任务：${id}`;
+        }
+
+        const rawLimit = args.limit;
+        const limit =
+          typeof rawLimit === "number" && Number.isFinite(rawLimit)
+            ? Math.min(MAX_HISTORY_LIMIT, Math.max(1, Math.floor(rawLimit)))
+            : DEFAULT_HISTORY_LIMIT;
+
+        const runs = options.store.listRuns(job.id, limit);
+        if (runs.length === 0) {
+          return `定时任务 (${job.id})「${job.name}」暂无运行记录。`;
+        }
+
+        const tz = job.schedule.type === "cron" ? job.schedule.timezone : DEFAULT_TIMEZONE;
+        const maxOutputPerRun =
+          runs.length === 1
+            ? SINGLE_RUN_MAX_OUTPUT_CHARS
+            : Math.max(
+                MIN_PER_RUN_OUTPUT_CHARS,
+                Math.min(
+                  MAX_MULTI_RUN_OUTPUT_CHARS,
+                  Math.floor(MULTI_RUN_TOTAL_OUTPUT_CHARS / runs.length)
+                )
+              );
+
+        const header = `定时任务 (${job.id})「${job.name}」最近 ${runs.length} 次运行记录（当前状态：${job.state}，类型：${job.taskType}）：`;
+        const blocks = runs.map((run, i) => {
+          const metaParts = [
+            `[${i + 1}] ${formatTs(run.startedAt ?? run.scheduledAt, tz)}`,
+            `状态：${run.status}`,
+            `触发：${run.trigger}`,
+          ];
+          if (run.startedAt !== undefined && run.finishedAt !== undefined) {
+            metaParts.push(`耗时：${formatDuration(run.finishedAt - run.startedAt)}`);
+          }
+          if (run.skipReason) {
+            metaParts.push(`跳过原因：${run.skipReason}`);
+          }
+          if (run.missedCount !== undefined) {
+            metaParts.push(`漏跑次数：${run.missedCount}`);
+          }
+
+          const lines = [metaParts.join(" | ")];
+          if (run.error) {
+            lines.push(`  错误：${run.error}`);
+          }
+          if (run.output?.trim()) {
+            const label = run.status === "silent" ? "说明（未推送）" : "内容";
+            lines.push(`  ${label}：${truncateText(run.output.trim(), maxOutputPerRun)}`);
+          } else if (run.status === "silent") {
+            lines.push("  说明：静默完成（未推送消息）");
+          }
+          return lines.join("\n");
+        });
+
+        return [header, ...blocks].join("\n");
       },
     },
     {

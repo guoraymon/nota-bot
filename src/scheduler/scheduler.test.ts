@@ -122,6 +122,31 @@ describe("Scheduler", () => {
     }
   });
 
+  test("stores summary in run.output on silent run without overwriting job.lastResultSummary", async () => {
+    const env = createTestEnv(Date.parse("2026-12-29T01:30:00Z"));
+    try {
+      env.scheduler.registerHandler({
+        type: "demo",
+        validateConfig: (c) => c,
+        async execute() {
+          return { silent: true, summary: "已审查 3 个提交，未发现严重问题" };
+        },
+      });
+      env.store.saveJob(makeJob({ lastResultSummary: "previous delivered summary" }));
+
+      const run = await env.scheduler.runNow("job_1");
+      expect(run.status).toBe("silent");
+      expect(run.output).toBe("已审查 3 个提交，未发现严重问题");
+      expect(env.sent).toEqual([]);
+
+      const jobAfter = env.store.getJob("job_1")!;
+      expect(jobAfter.lastResultSummary).toBe("previous delivered summary");
+    } finally {
+      await env.scheduler.stop();
+      env.store.close();
+    }
+  });
+
   test("skips overlapping run", async () => {
     const env = createTestEnv(Date.parse("2026-12-29T01:30:00Z"));
     try {

@@ -188,4 +188,171 @@ describe("schedule MCP tools", () => {
       store.close();
     }
   });
+
+  test("schedule_history returns formatted runs, enforces visibility, respects limit, and truncates long output", async () => {
+    const store = new ScheduleStore({ dbPath: ":memory:" });
+    const delivery = new OutboundDeliveryRegistry();
+    const scheduler = new Scheduler({ store, delivery });
+    const tools = createScheduleTools({ store, scheduler });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    const historyTool = byName.get("schedule_history")!;
+    const baseTime = Date.parse("2026-12-30T01:30:00Z");
+
+    try {
+      const ctxU1 = makeCtx();
+      const ctxU2 = makeCtx({
+        actor: { channel: "dingtalk", isGroup: true, userId: "u2" },
+      });
+      const ctxOtherGroup = makeCtx({
+        sessionId: "dingtalk-group-g2",
+        deliveryTarget: {
+          channel: "dingtalk",
+          channelKey: "main",
+          isGroup: true,
+          conversationId: "cid_g2",
+        },
+      });
+
+      // Missing/empty id
+      expect(await historyTool.handler({ id: "   " }, ctxU1)).toContain("请提供定时任务 ID");
+
+      // Config job targeting g1
+      store.saveJob({
+        id: "daily-review-king",
+        name: "每日代码审查",
+        source: "config",
+        taskType: "code_review",
+        taskConfig: {},
+        targets: [
+          {
+            channel: "dingtalk",
+            channelKey: "main",
+            isGroup: true,
+            conversationId: "cid_g1",
+          },
+        ],
+        schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
+        timeoutMs: 600_000,
+        state: "active",
+        nextRunAt: baseTime + 86_400_000,
+        consecutiveFailures: 0,
+        createdAt: baseTime,
+        updatedAt: baseTime,
+      });
+
+      // Empty history
+      expect(await historyTool.handler({ id: "daily-review-king" }, ctxU1)).toContain("暂无运行记录");
+
+      // Populate diverse run records
+      store.saveRun({
+        id: "run_1",
+        jobId: "daily-review-king",
+        trigger: "schedule",
+        scheduledAt: baseTime - 400_000,
+        startedAt: baseTime - 400_000,
+        finishedAt: baseTime - 400_000,
+        status: "missed",
+        missedCount: 2,
+      });
+      store.saveRun({
+        id: "run_2",
+        jobId: "daily-review-king",
+        trigger: "schedule",
+        scheduledAt: baseTime - 300_000,
+        startedAt: baseTime - 300_000,
+        finishedAt: baseTime - 300_000,
+        status: "skipped",
+        skipReason: "overlap",
+      });
+      store.saveRun({
+        id: "run_3",
+        jobId: "daily-review-king",
+        trigger: "manual",
+        scheduledAt: baseTime - 200_000,
+        startedAt: baseTime - 200_000,
+        finishedAt: baseTime - 195_500,
+        status: "silent",
+      });
+      store.saveRun({
+        id: "run_4",
+        jobId: "daily-review-king",
+        trigger: "schedule",
+        scheduledAt: baseTime - 100_000,
+        startedAt: baseTime - 100_000,
+        finishedAt: baseTime - 35_000,
+        status: "silent",
+        output: "已审查 3 个提交，未发现严重问题",
+      });
+      store.saveRun({
+        id: "run_5",
+        jobId: "daily-review-king",
+        trigger: "schedule",
+        scheduledAt: baseTime,
+        startedAt: baseTime,
+        finishedAt: baseTime + 500,
+        status: "failed",
+        error: "git fetch failed",
+      });
+
+      // Another group member in the same target group can inspect the config job history.
+      const fullRes = await historyTool.handler({ id: "daily-review-king" }, ctxU2);
+      expect(fullRes).toContain("最近 5 次运行记录");
+      expect(fullRes).toContain("状态：failed");
+      expect(fullRes).toContain("耗时：500ms");
+      expect(fullRes).toContain("错误：git fetch failed");
+      expect(fullRes).toContain("说明（未推送）：已审查 3 个提交，未发现严重问题");
+      expect(fullRes).toContain("耗时：1m5s");
+      expect(fullRes).toContain("说明：静默完成（未推送消息）");
+      expect(fullRes).toContain("耗时：4.5s");
+      expect(fullRes).toContain("跳过原因：overlap");
+      expect(fullRes).toContain("漏跑次数：2");
+
+      // Respects limit
+      const limitedRes = await historyTool.handler({ id: "daily-review-king", limit: 2 }, ctxU1);
+      expect(limitedRes).toContain("最近 2 次运行记录");
+      expect(limitedRes).toContain("git fetch failed");
+      expect(limitedRes).toContain("已审查 3 个提交，未发现严重问题");
+      expect(limitedRes).not.toContain("跳过原因：overlap");
+
+      // Other group is blocked
+      expect(await historyTool.handler({ id: "daily-review-king" }, ctxOtherGroup)).toContain("未找到");
+
+      // Archived one-shot chat job with long output is visible and truncated properly
+      store.saveJob({
+        id: "job_once",
+        name: "一次性播报",
+        source: "chat",
+        taskType: "prompt",
+        taskConfig: { prompt: "播报" },
+        sessionId: ctxU1.sessionId,
+        creatorUserId: "u1",
+        targets: [ctxU1.deliveryTarget!],
+        schedule: { type: "at", at: "2026-12-30T09:30:00+08:00" },
+        timeoutMs: 600_000,
+        state: "archived",
+        consecutiveFailures: 0,
+        createdAt: baseTime,
+        updatedAt: baseTime,
+      });
+      store.saveRun({
+        id: "run_long",
+        jobId: "job_once",
+        trigger: "schedule",
+        scheduledAt: baseTime,
+        startedAt: baseTime,
+        finishedAt: baseTime + 2_000,
+        status: "succeeded",
+        output: "A".repeat(4500),
+      });
+
+      const archivedRes = await historyTool.handler({ id: "job_once", limit: 1 }, ctxU2);
+      expect(archivedRes).toContain("当前状态：archived");
+      expect(archivedRes).toContain("内容：");
+      expect(archivedRes).toContain("...(已截断)");
+      expect(archivedRes).not.toContain("A".repeat(4001));
+    } finally {
+      await scheduler.stop();
+      store.close();
+    }
+  });
 });
