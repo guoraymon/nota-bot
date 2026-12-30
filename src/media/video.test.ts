@@ -4,24 +4,22 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  detectImageFormat,
-  formatClockTime,
-  formatStoryboardTag,
-  parseStoryboardInfo,
-} from "./image-normalize";
-import {
   buildVideoSegmentsFromTimestamps,
   deduplicateAndCapCandidates,
+  detectImageFormat,
   detectVideoFormat,
   extractVideoZoomFrames,
+  formatClockTime,
+  formatStoryboardTag,
   isVideoExtension,
   parseSrtToCompactText,
+  parseStoryboardInfo,
   planVideoStoryboards,
   saveNormalizedVideo,
   selectCandidateTimestamps,
+  VideoCache,
   VideoLimitError,
-} from "./video-normalize";
-import { VideoCache } from "./video-cache";
+} from "./index";
 
 const tempDirs: string[] = [];
 

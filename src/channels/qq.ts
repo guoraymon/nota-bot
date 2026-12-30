@@ -41,9 +41,7 @@ import {
   resolveQQRawContent,
   type QQBatchItem,
 } from "./qq-parser";
-import { formatClockTime } from "../image-normalize";
-import type { VideoCache } from "../video-cache";
-import { VideoLimitError } from "../video-normalize";
+import { formatClockTime, VideoLimitError, type VideoCache } from "../media";
 
 export { QQ_PASSTHROUGH_COMMANDS };
 

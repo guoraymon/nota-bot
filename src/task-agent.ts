@@ -10,7 +10,7 @@ import {
   type TaskFailureKind,
 } from "./agent-bridge";
 import { MEDIA_DIR } from "./dingtalk-api";
-import { formatStoryboardTag, parseStoryboardInfo } from "./image-normalize";
+import { formatStoryboardTag, parseStoryboardInfo } from "./media/types";
 import type { HostToolServer, McpToolDefinition } from "./mcp/host-tool-server";
 
 interface SessionTaskState {

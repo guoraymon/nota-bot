@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { killProcessTree, TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
-import { formatClockTime, parseStoryboardInfo, type StoryboardInfo } from "./image-normalize";
+import { formatClockTime, parseStoryboardInfo, type StoryboardInfo } from "./media/types";
 import type { SafetyGuard } from "./safety";
 
 export interface PiMcpServerConfig {

@@ -9,7 +9,7 @@ import {
   type AgentBridge,
   type AgentRunMetrics,
 } from "./agent-bridge";
-import { formatClockTime, parseStoryboardInfo } from "./image-normalize";
+import { formatClockTime, parseStoryboardInfo } from "./media/types";
 import type { SafetyGuard } from "./safety";
 
 export interface ClaudeBridgeOptions {

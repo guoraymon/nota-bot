@@ -2,8 +2,8 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { VideoCache } from "./video-cache";
-import { createVideoTools } from "./video-tools";
+import { VideoCache } from "./cache";
+import { createVideoTools } from "./tools";
 
 const tempDirs: string[] = [];
 

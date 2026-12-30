@@ -3,8 +3,12 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDingTalkOpenApiClient, isDingTalkRateLimitResponse } from "./dingtalk-api";
-import { detectImageFormat, parseStoryboardInfo } from "./image-normalize";
-import { MAX_VIDEO_BYTES, VideoLimitError } from "./video-normalize";
+import {
+  detectImageFormat,
+  MAX_VIDEO_BYTES,
+  parseStoryboardInfo,
+  VideoLimitError,
+} from "./media";
 
 const SILENT_LOGGER = { warn: () => {} };
 

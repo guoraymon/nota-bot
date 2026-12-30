@@ -1,24 +1,33 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
-import { extname, join } from "node:path";
+import { join } from "node:path";
+import type { VideoCache } from "./cache";
+import { resolveFfprobeBin, runMediaProcess, runMediaProcessBinary } from "./ffmpeg";
+import { extractEmbeddedSubtitle, TEXT_SUBTITLE_CODECS } from "./subtitle";
 import {
   formatClockTime,
   formatStoryboardTag,
+  getFileExtension,
+  MAX_VIDEO_BYTES,
+  MAX_VIDEO_DURATION_SEC,
   MEDIA_DIR,
   planStoryboardLayout,
-  resolveFfprobeBin,
+  startsWithAscii,
   STORYBOARD_BORDER_COLOR,
   STORYBOARD_MARGIN,
   STORYBOARD_MAX_COMPOSITE_SIDE,
   STORYBOARD_PADDING,
-} from "./image-normalize";
-import type { VideoCache } from "./video-cache";
+  VIDEO_EXTS,
+  VideoLimitError,
+  type CandidateTimestamp,
+  type ExtractedVideoFrame,
+  type NormalizedVideoResult,
+  type ProbedVideoMetadata,
+  type VideoFormat,
+  type VideoStoryboardSegment,
+} from "./types";
 
-export const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
-export const MAX_VIDEO_DURATION_SEC = 180;
-export const VIDEO_FETCH_TIMEOUT_MS = 30_000;
 const VIDEO_PROCESS_TIMEOUT_MS = 30_000;
-const VIDEO_SUBTITLE_MAX_CHARS = 4_000;
 const SMART_DETECT_MIN_DURATION_SEC = 6;
 const SCENE_DETECT_FPS = 4;
 const SCENE_THRESHOLD = 0.18;
@@ -31,35 +40,6 @@ const ZOOM_FRAME_MAX_SIDE = 1280;
 const ZOOM_FRAME_MIN_COUNT = 1;
 const ZOOM_FRAME_MAX_COUNT = 4;
 const ZOOM_FRAME_DEFAULT_COUNT = 2;
-const VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi", ".flv", ".m4v"]);
-const TEXT_SUBTITLE_CODECS = new Set([
-  "subrip",
-  "srt",
-  "ass",
-  "ssa",
-  "mov_text",
-  "webvtt",
-  "text",
-]);
-
-export type VideoFormat = "mp4" | "mov" | "webm" | "mkv" | "avi" | "flv" | "unknown";
-
-export interface VideoStoryboardSegment {
-  readonly startSec: number;
-  readonly endSec: number;
-  readonly timestamps: readonly number[];
-  readonly cols: number;
-  readonly rows: number;
-  readonly tileWidth: number;
-  readonly tileHeight: number;
-}
-
-export interface NormalizedVideoResult {
-  readonly imagePaths: string[];
-  readonly durationSec: number;
-  readonly subtitleText?: string;
-  readonly videoId?: string;
-}
 
 export interface SaveNormalizedVideoOptions {
   contentType?: string | null;
@@ -75,11 +55,6 @@ export interface SaveNormalizedVideoOptions {
   sessionId?: string;
 }
 
-export interface ExtractedVideoFrame {
-  readonly path: string;
-  readonly timestampSec: number;
-}
-
 export interface ExtractZoomFramesOptions {
   startSec: number;
   endSec: number;
@@ -87,54 +62,6 @@ export interface ExtractZoomFramesOptions {
   durationSec?: number;
   dir?: string;
   ffmpegBin?: string | null;
-}
-
-export interface ProbedVideoMetadata {
-  readonly durationSec: number;
-  readonly width: number;
-  readonly height: number;
-  readonly hasVideo: boolean;
-  readonly hasTextSubtitle: boolean;
-}
-
-export interface CandidateTimestamp {
-  readonly time: number;
-  readonly isScene: boolean;
-}
-
-export class VideoLimitError extends Error {
-  readonly reason: "size" | "duration";
-
-  constructor(reason: "size" | "duration", message: string) {
-    super(message);
-    this.name = "VideoLimitError";
-    this.reason = reason;
-  }
-}
-
-function getFileExtension(nameOrUrl?: string): string {
-  if (!nameOrUrl) return "";
-  try {
-    const pathname =
-      nameOrUrl.startsWith("http://") || nameOrUrl.startsWith("https://")
-        ? new URL(nameOrUrl).pathname
-        : nameOrUrl;
-    return extname(pathname).toLowerCase();
-  } catch {
-    return extname(nameOrUrl).toLowerCase();
-  }
-}
-
-export function isVideoExtension(nameOrUrl?: string): boolean {
-  return VIDEO_EXTS.has(getFileExtension(nameOrUrl));
-}
-
-function startsWithAscii(bytes: Uint8Array, offset: number, ascii: string): boolean {
-  if (offset + ascii.length > bytes.length) return false;
-  for (let i = 0; i < ascii.length; i++) {
-    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
-  }
-  return true;
 }
 
 function containsAscii(bytes: Uint8Array, limit: number, ascii: string): boolean {
@@ -208,51 +135,6 @@ function extForVideoFormat(
       return ".mp4";
     }
   }
-}
-
-function parseSrtTimestamp(raw: string): number {
-  const parts = raw.trim().split(" ")[0]?.replace(",", ".").split(":");
-  if (!parts || parts.length !== 3) return 0;
-  const hours = Number(parts[0]);
-  const minutes = Number(parts[1]);
-  const seconds = Number(parts[2]);
-  if (!Number.isFinite(hours) || !Number.isFinite(minutes) || !Number.isFinite(seconds)) {
-    return 0;
-  }
-  return Math.max(0, hours * 3600 + minutes * 60 + seconds);
-}
-
-export function parseSrtToCompactText(
-  srt: string,
-  maxChars = VIDEO_SUBTITLE_MAX_CHARS
-): string | undefined {
-  const normalized = srt.replace(/\r/g, "").trim();
-  if (!normalized) return undefined;
-
-  const lines: string[] = [];
-  let lastText = "";
-
-  for (const block of normalized.split(/\n{2,}/)) {
-    const rawLines = block.trim().split("\n");
-    const timingIdx = rawLines.findIndex((line) => line.includes("-->"));
-    if (timingIdx < 0) continue;
-    const startRaw = rawLines[timingIdx]!.split("-->")[0] ?? "";
-    const text = rawLines
-      .slice(timingIdx + 1)
-      .join(" ")
-      .replace(/<[^>]+>|\{\\[^}]*\}/g, "")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!text || text === lastText) continue;
-    lastText = text;
-    lines.push(`[${formatClockTime(parseSrtTimestamp(startRaw))}] ${text}`);
-  }
-
-  if (lines.length === 0) return undefined;
-  const full = lines.join("\n");
-  if (full.length <= maxChars) return full;
-  const suffix = "…（字幕较长已截断）";
-  return `${full.slice(0, Math.max(0, maxChars - suffix.length))}${suffix}`;
 }
 
 export function planVideoStoryboards(
@@ -573,85 +455,66 @@ async function probeVideoMetadata(
   ffprobeBin: string,
   filePath: string
 ): Promise<ProbedVideoMetadata> {
-  const proc = Bun.spawn(
+  const { stdout, stderr, exitCode, timedOut } = await runMediaProcess(
     [ffprobeBin, "-v", "error", "-show_streams", "-show_format", "-of", "json", filePath],
-    { stdout: "pipe", stderr: "pipe" }
+    VIDEO_PROCESS_TIMEOUT_MS,
+    { captureStdout: true }
   );
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore kill errors
-    }
-  }, VIDEO_PROCESS_TIMEOUT_MS);
-
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (timedOut) {
-      throw new Error("ffprobe timed out probing video metadata");
-    }
-    if (exitCode !== 0) {
-      throw new Error(`ffprobe failed (${exitCode}): ${stderr.trim() || "unknown error"}`);
-    }
-    const parsed = JSON.parse(stdout) as {
-      streams?: Array<{
-        codec_type?: string;
-        codec_name?: string;
-        width?: unknown;
-        height?: unknown;
-        duration?: unknown;
-        tags?: { rotate?: unknown };
-        side_data_list?: Array<{ rotation?: unknown }>;
-      }>;
-      format?: { duration?: unknown };
-    };
-    const streams = parsed.streams ?? [];
-    const videoStream = streams.find((s) => s.codec_type === "video");
-    if (!videoStream) {
-      return {
-        durationSec: 0,
-        width: 0,
-        height: 0,
-        hasVideo: false,
-        hasTextSubtitle: false,
-      };
-    }
-    let width = Number(videoStream.width) || 0;
-    let height = Number(videoStream.height) || 0;
-    const rotation = readRotationDegrees(videoStream);
-    if (Math.abs(Math.round(rotation)) % 180 === 90) {
-      [width, height] = [height, width];
-    }
-    const durationSec = Number(parsed.format?.duration) || Number(videoStream.duration) || 0;
-    const hasTextSubtitle = streams.some(
-      (s) =>
-        s.codec_type === "subtitle" &&
-        TEXT_SUBTITLE_CODECS.has((s.codec_name ?? "").toLowerCase())
-    );
-    return {
-      durationSec: Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0,
-      width,
-      height,
-      hasVideo: width > 0 && height > 0,
-      hasTextSubtitle,
-    };
-  } finally {
-    clearTimeout(timer);
+  if (timedOut) {
+    throw new Error("ffprobe timed out probing video metadata");
   }
+  if (exitCode !== 0) {
+    throw new Error(`ffprobe failed (${exitCode}): ${stderr.trim() || "unknown error"}`);
+  }
+  const parsed = JSON.parse(stdout) as {
+    streams?: Array<{
+      codec_type?: string;
+      codec_name?: string;
+      width?: unknown;
+      height?: unknown;
+      duration?: unknown;
+      tags?: { rotate?: unknown };
+      side_data_list?: Array<{ rotation?: unknown }>;
+    }>;
+    format?: { duration?: unknown };
+  };
+  const streams = parsed.streams ?? [];
+  const videoStream = streams.find((s) => s.codec_type === "video");
+  if (!videoStream) {
+    return {
+      durationSec: 0,
+      width: 0,
+      height: 0,
+      hasVideo: false,
+      hasTextSubtitle: false,
+    };
+  }
+  let width = Number(videoStream.width) || 0;
+  let height = Number(videoStream.height) || 0;
+  const rotation = readRotationDegrees(videoStream);
+  if (Math.abs(Math.round(rotation)) % 180 === 90) {
+    [width, height] = [height, width];
+  }
+  const durationSec = Number(parsed.format?.duration) || Number(videoStream.duration) || 0;
+  const hasTextSubtitle = streams.some(
+    (s) =>
+      s.codec_type === "subtitle" &&
+      TEXT_SUBTITLE_CODECS.has((s.codec_name ?? "").toLowerCase())
+  );
+  return {
+    durationSec: Number.isFinite(durationSec) && durationSec > 0 ? durationSec : 0,
+    width,
+    height,
+    hasVideo: width > 0 && height > 0,
+    hasTextSubtitle,
+  };
 }
 
 async function detectSceneChanges(
   ffmpegBin: string,
   filePath: string
 ): Promise<number[]> {
-  const { stderr, exitCode, timedOut } = await runProcess(
+  const { stderr, exitCode, timedOut } = await runMediaProcess(
     [
       ffmpegBin,
       "-nostdin",
@@ -667,8 +530,7 @@ async function detectSceneChanges(
       "null",
       "-",
     ],
-    VIDEO_PROCESS_TIMEOUT_MS,
-    { captureStderr: true }
+    VIDEO_PROCESS_TIMEOUT_MS
   );
   if (timedOut) {
     throw new Error("ffmpeg timed out detecting video scene changes");
@@ -703,84 +565,17 @@ async function extractGrayThumbnails(
   const fc = `${chains.join(";")};${concatIn}concat=n=${timestamps.length}:v=1:a=0[out]`;
   args.push("-filter_complex", fc, "-map", "[out]", "-fps_mode", "passthrough", "-f", "rawvideo", "-");
 
-  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore kill errors
-    }
-  }, VIDEO_PROCESS_TIMEOUT_MS);
-
-  try {
-    const [stdoutBuf, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).arrayBuffer(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (timedOut) {
-      throw new Error("ffmpeg timed out extracting video thumbnails");
-    }
-    if (exitCode !== 0) {
-      throw new Error(`ffmpeg thumbnail extraction failed (${exitCode}): ${stderr.trim() || "unknown error"}`);
-    }
-    return new Uint8Array(stdoutBuf);
-  } finally {
-    clearTimeout(timer);
+  const { stdout, stderr, exitCode, timedOut } = await runMediaProcessBinary(
+    args,
+    VIDEO_PROCESS_TIMEOUT_MS
+  );
+  if (timedOut) {
+    throw new Error("ffmpeg timed out extracting video thumbnails");
   }
-}
-
-async function runProcess(
-  args: string[],
-  timeoutMs: number,
-  options?: { captureStdout?: boolean; captureStderr?: boolean }
-): Promise<{ stdout: string; stderr: string; exitCode: number; timedOut: boolean }> {
-  const proc = Bun.spawn(args, {
-    stdout: options?.captureStdout ? "pipe" : "ignore",
-    stderr: "pipe",
-  });
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore kill errors
-    }
-  }, timeoutMs);
-
-  try {
-    const [stdout, stderr, exitCode] = await Promise.all([
-      options?.captureStdout ? new Response(proc.stdout).text() : Promise.resolve(""),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    return { stdout, stderr, exitCode, timedOut };
-  } finally {
-    clearTimeout(timer);
+  if (exitCode !== 0) {
+    throw new Error(`ffmpeg thumbnail extraction failed (${exitCode}): ${stderr.trim() || "unknown error"}`);
   }
-}
-
-async function extractEmbeddedSubtitle(
-  ffmpegBin: string,
-  filePath: string
-): Promise<string | undefined> {
-  try {
-    const { stdout, exitCode, timedOut } = await runProcess(
-      [ffmpegBin, "-v", "error", "-i", filePath, "-map", "0:s:0", "-f", "srt", "-"],
-      VIDEO_PROCESS_TIMEOUT_MS,
-      { captureStdout: true }
-    );
-    if (timedOut || exitCode !== 0 || !stdout.trim()) {
-      return undefined;
-    }
-    return parseSrtToCompactText(stdout);
-  } catch {
-    return undefined;
-  }
+  return stdout;
 }
 
 export async function saveNormalizedVideo(
@@ -909,7 +704,7 @@ export async function saveNormalizedVideo(
         args.push("-filter_complex", fc, "-map", "[out]", "-frames:v", "1", outPath);
       }
 
-      const { stderr, exitCode, timedOut } = await runProcess(args, VIDEO_PROCESS_TIMEOUT_MS);
+      const { stderr, exitCode, timedOut } = await runMediaProcess(args, VIDEO_PROCESS_TIMEOUT_MS);
       if (timedOut) {
         rmSync(outPath, { force: true });
         throw new Error(`ffmpeg timed out rendering ${label} video storyboard`);
@@ -928,7 +723,7 @@ export async function saveNormalizedVideo(
     }
 
     const subtitleText = metadata.hasTextSubtitle
-      ? await extractEmbeddedSubtitle(ffmpegBin, rawPath)
+      ? await extractEmbeddedSubtitle(ffmpegBin, rawPath, VIDEO_PROCESS_TIMEOUT_MS)
       : undefined;
 
     let videoId: string | undefined;
@@ -1016,7 +811,7 @@ export async function extractVideoZoomFrames(
     for (let i = 0; i < timestamps.length; i++) {
       const ts = timestamps[i]!;
       const outPath = join(dir, `zoom-${runId}-${i}.png`);
-      const { stderr, exitCode, timedOut } = await runProcess(
+      const { stderr, exitCode, timedOut } = await runMediaProcess(
         [
           ffmpegBin,
           "-y",

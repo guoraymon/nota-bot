@@ -10,7 +10,7 @@ import {
   planStoryboardLayout,
   sampleFrameIndices,
   saveNormalizedImage,
-} from "./image-normalize";
+} from "./index";
 
 const tempDirs: string[] = [];
 

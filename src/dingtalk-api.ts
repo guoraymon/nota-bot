@@ -1,17 +1,18 @@
 import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { extractTitle, hasMarkdown, normalizeDingTalkMarkdown } from "./dingtalk-format";
-import { MEDIA_DIR, saveNormalizedImage } from "./image-normalize";
-import type { VideoCache } from "./video-cache";
 import {
   MAX_VIDEO_BYTES,
+  MEDIA_DIR,
+  saveNormalizedImage,
   saveNormalizedVideo,
   VIDEO_FETCH_TIMEOUT_MS,
   VideoLimitError,
   type NormalizedVideoResult,
-} from "./video-normalize";
+  type VideoCache,
+} from "./media";
 
-export { MEDIA_DIR } from "./image-normalize";
+export { MEDIA_DIR } from "./media";
 
 const DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
 

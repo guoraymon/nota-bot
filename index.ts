@@ -48,8 +48,7 @@ import {
   type CodeReviewToolTarget,
 } from "./src/tasks/code-review";
 import { createPromptTaskHandler } from "./src/tasks/prompt";
-import { VideoCache } from "./src/video-cache";
-import { createVideoTools } from "./src/video-tools";
+import { createVideoTools, VideoCache } from "./src/media";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);

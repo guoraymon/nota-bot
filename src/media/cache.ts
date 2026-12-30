@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { MEDIA_DIR } from "./image-normalize";
+import { MEDIA_DIR } from "./types";
 
 export const DEFAULT_VIDEO_CACHE_DIR = join(MEDIA_DIR, "video-cache");
 export const DEFAULT_VIDEO_CACHE_TTL_MS = 24 * 60 * 60 * 1000;

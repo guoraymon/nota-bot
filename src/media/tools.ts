@@ -1,8 +1,8 @@
 import { rmSync } from "node:fs";
-import { formatClockTime } from "./image-normalize";
-import type { McpToolDefinition } from "./mcp/host-tool-server";
-import type { VideoCache } from "./video-cache";
-import { extractVideoZoomFrames } from "./video-normalize";
+import type { McpToolDefinition } from "../mcp/host-tool-server";
+import type { VideoCache } from "./cache";
+import { formatClockTime } from "./types";
+import { extractVideoZoomFrames } from "./video";
 
 export type VideoVisionFn = (
   images: string[],

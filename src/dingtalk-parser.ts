@@ -1,4 +1,4 @@
-import { isVideoExtension } from "./video-normalize";
+import { isVideoExtension } from "./media/types";
 
 interface DingTalkRichTextItem {
   text?: string;

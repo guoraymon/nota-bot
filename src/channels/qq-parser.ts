@@ -6,18 +6,16 @@ import type {
 } from "@tencent-connect/qqbot-nodejs";
 import {
   detectImageFormat,
-  saveNormalizedImage,
-  type ImageFormat,
-} from "../image-normalize";
-import type { VideoCache } from "../video-cache";
-import {
   isVideoExtension,
   MAX_VIDEO_BYTES,
+  saveNormalizedImage,
   saveNormalizedVideo,
   VIDEO_FETCH_TIMEOUT_MS,
   VideoLimitError,
+  type ImageFormat,
   type NormalizedVideoResult,
-} from "../video-normalize";
+  type VideoCache,
+} from "../media";
 
 export const QQ_PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
 export const QQ_ALL_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop", "/id"]);

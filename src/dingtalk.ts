@@ -18,12 +18,10 @@ import {
   type DingTalkBatchItem,
   type DingTalkRobotMessage,
 } from "./dingtalk-parser";
+import { formatClockTime, VideoLimitError, type VideoCache } from "./media";
 import { MessageBatcher } from "./message-batcher";
-import { formatClockTime } from "./image-normalize";
 import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
-import type { VideoCache } from "./video-cache";
-import { VideoLimitError } from "./video-normalize";
 
 export {
   extractDingTalkInput,
