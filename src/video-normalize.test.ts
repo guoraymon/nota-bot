@@ -13,6 +13,7 @@ import {
   buildVideoSegmentsFromTimestamps,
   deduplicateAndCapCandidates,
   detectVideoFormat,
+  extractVideoZoomFrames,
   isVideoExtension,
   parseSrtToCompactText,
   planVideoStoryboards,
@@ -20,6 +21,7 @@ import {
   selectCandidateTimestamps,
   VideoLimitError,
 } from "./video-normalize";
+import { VideoCache } from "./video-cache";
 
 const tempDirs: string[] = [];
 
@@ -340,6 +342,33 @@ describe("saveNormalizedVideo end-to-end", () => {
     });
     expect(resSub.imagePaths).toHaveLength(1);
     expect(resSub.subtitleText).toContain("[00:00] 报错提示测试");
+
+    // 6. Caching via saveNormalizedVideo + extractVideoZoomFrames high-res single frames
+    const cacheDir = makeTempDir();
+    const videoCache = new VideoCache({ dir: cacheDir });
+    const cachedRes = await saveNormalizedVideo(shortBytes, {
+      dir,
+      contentType: "video/mp4",
+      videoCache,
+      sessionId: "qq-c2c-zoom",
+    });
+    expect(cachedRes.videoId).toBeDefined();
+    const cachedEntry = videoCache.getForSession("qq-c2c-zoom", cachedRes.videoId);
+    expect(cachedEntry).toBeDefined();
+    expect(videoCache.getForSession("other-session", cachedRes.videoId)).toBeUndefined();
+
+    const zoomFrames = await extractVideoZoomFrames(cachedEntry!.filePath, {
+      startSec: 1,
+      endSec: 5,
+      count: 3,
+      durationSec: cachedEntry!.durationSec,
+      dir,
+    });
+    expect(zoomFrames).toHaveLength(3);
+    expect(zoomFrames.map((f) => f.timestampSec)).toEqual([1, 3, 5]);
+    for (const frame of zoomFrames) {
+      expect(detectImageFormat(new Uint8Array(readFileSync(frame.path)))).toBe("png");
+    }
 
     expect(readdirSync(dir).some((name) => name.includes("-raw"))).toBe(false);
   });

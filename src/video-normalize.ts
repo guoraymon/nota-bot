@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
 import {
   formatClockTime,
@@ -12,6 +12,7 @@ import {
   STORYBOARD_MAX_COMPOSITE_SIDE,
   STORYBOARD_PADDING,
 } from "./image-normalize";
+import type { VideoCache } from "./video-cache";
 
 export const MAX_VIDEO_BYTES = 50 * 1024 * 1024;
 export const MAX_VIDEO_DURATION_SEC = 180;
@@ -26,6 +27,10 @@ const THUMB_SIZE = 32;
 const THUMB_BYTES = THUMB_SIZE * THUMB_SIZE;
 const DEDUP_PIXEL_DIFF_THRESHOLD = 5.0;
 const MAX_THUMB_CANDIDATES = 32;
+const ZOOM_FRAME_MAX_SIDE = 1280;
+const ZOOM_FRAME_MIN_COUNT = 1;
+const ZOOM_FRAME_MAX_COUNT = 4;
+const ZOOM_FRAME_DEFAULT_COUNT = 2;
 const VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi", ".flv", ".m4v"]);
 const TEXT_SUBTITLE_CODECS = new Set([
   "subrip",
@@ -53,6 +58,7 @@ export interface NormalizedVideoResult {
   readonly imagePaths: string[];
   readonly durationSec: number;
   readonly subtitleText?: string;
+  readonly videoId?: string;
 }
 
 export interface SaveNormalizedVideoOptions {
@@ -65,6 +71,22 @@ export interface SaveNormalizedVideoOptions {
   maxBytes?: number;
   maxDurationSec?: number;
   sourceLabel?: string;
+  videoCache?: VideoCache;
+  sessionId?: string;
+}
+
+export interface ExtractedVideoFrame {
+  readonly path: string;
+  readonly timestampSec: number;
+}
+
+export interface ExtractZoomFramesOptions {
+  startSec: number;
+  endSec: number;
+  count?: number;
+  durationSec?: number;
+  dir?: string;
+  ffmpegBin?: string | null;
 }
 
 export interface ProbedVideoMetadata {
@@ -909,10 +931,24 @@ export async function saveNormalizedVideo(
       ? await extractEmbeddedSubtitle(ffmpegBin, rawPath)
       : undefined;
 
+    let videoId: string | undefined;
+    if (options.videoCache && options.sessionId) {
+      const cached = options.videoCache.put({
+        bytes,
+        ext: rawExt,
+        durationSec: metadata.durationSec,
+        width: metadata.width,
+        height: metadata.height,
+        sessionId: options.sessionId,
+      });
+      videoId = cached.videoId;
+    }
+
     return {
       imagePaths,
       durationSec: metadata.durationSec,
       ...(subtitleText ? { subtitleText } : {}),
+      ...(videoId ? { videoId } : {}),
     };
   } catch (err) {
     for (const p of imagePaths) {
@@ -921,5 +957,104 @@ export async function saveNormalizedVideo(
     throw err;
   } finally {
     rmSync(rawPath, { force: true });
+  }
+}
+
+export async function extractVideoZoomFrames(
+  videoPath: string,
+  options: ExtractZoomFramesOptions
+): Promise<ExtractedVideoFrame[]> {
+  if (!existsSync(videoPath)) {
+    throw new Error(`Video file not found: ${videoPath}`);
+  }
+  if (
+    !Number.isFinite(options.startSec) ||
+    !Number.isFinite(options.endSec) ||
+    options.startSec < 0 ||
+    options.endSec < options.startSec
+  ) {
+    throw new Error("Invalid zoom frame time range: require 0 <= startSec <= endSec");
+  }
+
+  const ffmpegBin = options.ffmpegBin !== undefined ? options.ffmpegBin : Bun.which("ffmpeg");
+  if (!ffmpegBin) {
+    throw new Error("Zoom frame extraction requires ffmpeg, which is not available");
+  }
+
+  let clampedStart = options.startSec;
+  let clampedEnd = options.endSec;
+  if (options.durationSec !== undefined && options.durationSec > 0) {
+    const safeEnd = Math.max(0, options.durationSec - Math.min(0.25, options.durationSec * 0.05));
+    clampedStart = Math.min(clampedStart, safeEnd);
+    clampedEnd = Math.max(clampedStart, Math.min(clampedEnd, safeEnd));
+  }
+
+  let count = Math.min(
+    ZOOM_FRAME_MAX_COUNT,
+    Math.max(ZOOM_FRAME_MIN_COUNT, Math.round(options.count ?? ZOOM_FRAME_DEFAULT_COUNT))
+  );
+  if (clampedEnd - clampedStart < 0.05) {
+    count = 1;
+  }
+
+  const timestamps: number[] = [];
+  if (count === 1) {
+    timestamps.push(Number(clampedStart.toFixed(3)));
+  } else {
+    for (let i = 0; i < count; i++) {
+      const t = clampedStart + (i * (clampedEnd - clampedStart)) / (count - 1);
+      timestamps.push(Number(t.toFixed(3)));
+    }
+  }
+
+  const dir = options.dir ?? MEDIA_DIR;
+  mkdirSync(dir, { recursive: true });
+  const runId = randomUUID().slice(0, 8);
+  const frames: ExtractedVideoFrame[] = [];
+
+  try {
+    for (let i = 0; i < timestamps.length; i++) {
+      const ts = timestamps[i]!;
+      const outPath = join(dir, `zoom-${runId}-${i}.png`);
+      const { stderr, exitCode, timedOut } = await runProcess(
+        [
+          ffmpegBin,
+          "-y",
+          "-v",
+          "error",
+          "-ss",
+          ts.toFixed(3),
+          "-i",
+          videoPath,
+          "-frames:v",
+          "1",
+          "-vf",
+          `scale=w='min(${ZOOM_FRAME_MAX_SIDE},iw)':h='min(${ZOOM_FRAME_MAX_SIDE},ih)':force_original_aspect_ratio=decrease:flags=lanczos,setsar=1,format=rgb24`,
+          outPath,
+        ],
+        VIDEO_PROCESS_TIMEOUT_MS
+      );
+      if (timedOut) {
+        rmSync(outPath, { force: true });
+        throw new Error(`ffmpeg timed out extracting zoom frame at ${ts.toFixed(2)}s`);
+      }
+      if (exitCode !== 0) {
+        rmSync(outPath, { force: true });
+        throw new Error(
+          `ffmpeg failed extracting zoom frame at ${ts.toFixed(2)}s: ${stderr.trim() || `exit code ${exitCode}`}`
+        );
+      }
+      if (statSync(outPath).size === 0) {
+        rmSync(outPath, { force: true });
+        throw new Error(`ffmpeg produced empty zoom frame PNG at ${ts.toFixed(2)}s`);
+      }
+      frames.push({ path: outPath, timestampSec: ts });
+    }
+    return frames;
+  } catch (err) {
+    for (const frame of frames) {
+      rmSync(frame.path, { force: true });
+    }
+    throw err;
   }
 }
