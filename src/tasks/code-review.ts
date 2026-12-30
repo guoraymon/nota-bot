@@ -626,13 +626,13 @@ export async function runCodeReview(
     }
     const summary =
       prepared.emptyReason === "excluded_only"
-        ? `${config.repoName} (${prepared.rangeLabel}): ${prepared.commitCount} 个提交仅涉及已排除文件，跳过审查`
+        ? `${config.repoName} (${prepared.rangeLabel}): 变更仅涉及已排除文件，跳过审查`
         : `${config.repoName} (${prepared.rangeLabel}): 无新增提交`;
     if (!config.notifyOnEmpty) {
       return { silent: true, summary };
     }
     return {
-      output: `### 代码审查 · ${config.repoName}\n- 分支：\`${config.remote}/${config.branch}\`\n- 范围：\`${prepared.rangeLabel}\`\n- 结果：${prepared.emptyReason === "excluded_only" ? `${prepared.commitCount} 个提交仅涉及已排除文件` : "无新增提交"}，跳过本次审查。`,
+      output: `### 代码审查 · ${config.repoName}\n- 分支：\`${config.remote}/${config.branch}\`\n- 范围：\`${prepared.rangeLabel}\`\n- 结果：${prepared.emptyReason === "excluded_only" ? "变更仅涉及已排除文件" : "无新增提交"}，跳过本次审查。`,
       summary,
     };
   }
@@ -664,17 +664,18 @@ export async function runCodeReview(
   }
 
   if (isNoCriticalIssuesReport(report)) {
+    const summary = `${config.repoName} (${prepared.rangeLabel}): 审查完成，未发现严重问题`;
     return {
-      silent: true,
-      summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交，未发现严重问题`,
+      output: `✅ 代码审查 · ${config.repoName} (\`${prepared.rangeLabel}\`)：审查完成，未发现严重问题`,
+      summary,
     };
   }
 
-  const header = `### 代码审查风险提示 · ${config.repoName} (\`${config.remote}/${config.branch}\`)\n> 范围：\`${prepared.rangeLabel}\` · 提交数：${prepared.commits.length}`;
+  const header = `### 代码审查风险提示 · ${config.repoName} (\`${config.remote}/${config.branch}\`)\n> 范围：\`${prepared.rangeLabel}\``;
   const output = report.startsWith("###") ? report : `${header}\n\n${report}`;
   return {
     output,
-    summary: `${config.repoName} (${prepared.rangeLabel}): 已审查 ${prepared.commits.length} 个提交`,
+    summary: `${config.repoName} (${prepared.rangeLabel}): 审查完成，发现潜在严重问题`,
   };
 }
 

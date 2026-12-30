@@ -190,9 +190,11 @@ describe("code_review task handler", () => {
       const cleanResult = await handler.execute(cfg, ctx3);
       expect(capturedWorktree).toBe(firstWorktree);
       expect(existsSync(join(firstWorktree!, "ok.ts"))).toBe(true);
-      expect(cleanResult.silent).toBe(true);
-      expect(cleanResult.output).toBeUndefined();
+      expect(cleanResult.silent).toBeUndefined();
+      expect(cleanResult.output).toContain("审查完成，未发现严重问题");
+      expect(cleanResult.output).not.toContain("个提交");
       expect(cleanResult.summary).toContain("未发现严重问题");
+      expect(cleanResult.summary).not.toContain("个提交");
       expect(getSavedState3()).toMatchObject({ lastReviewedSha: sha3 });
     } finally {
       repos.cleanup();
@@ -307,6 +309,7 @@ describe("code_review task handler", () => {
       expect(called).toBe(false);
       expect(result.silent).toBe(true);
       expect(result.summary).toContain("已排除文件");
+      expect(result.summary).not.toContain("个提交");
       expect(getSavedState()).toMatchObject({ lastReviewedSha: headSha });
     } finally {
       repos.cleanup();
