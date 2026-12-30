@@ -250,4 +250,49 @@ describe("PiBridge vision cache key", () => {
     expect(calls[1]).toContain("第 2 张：视频分镜图（时间段 00:30–01:00，2列×4行，共 8 帧）");
     expect(calls[1]).not.toContain("其余为静态图片");
   });
+
+  it("supports public describeImages with a custom prompt and separate cache key", async () => {
+    const dir = makeTempDir();
+    const imgPath = join(dir, "zoom.png");
+    writeFileSync(imgPath, Buffer.from("zoom-frame-bytes"));
+
+    const logPath = join(dir, "vision-custom-stdin.jsonl");
+    const fakeScript = join(dir, "fake-pi-custom.ts");
+    await Bun.write(
+      fakeScript,
+      [
+        `import { appendFileSync } from "node:fs";`,
+        `const stdinText = await new Response(Bun.stdin.stream()).text();`,
+        `appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ stdin: stdinText }) + "\\n");`,
+        `process.stdout.write("custom:" + stdinText.slice(0, 12));`,
+      ].join("\n") + "\n"
+    );
+
+    let bin = process.execPath;
+    if (process.platform === "win32") {
+      const fakeBin = join(dir, "fake-pi-custom.cmd");
+      await Bun.write(fakeBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`);
+      bin = fakeBin;
+    } else {
+      const fakeBin = join(dir, "fake-pi-custom.sh");
+      await Bun.write(fakeBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`);
+      Bun.spawnSync(["chmod", "+x", fakeBin]);
+      bin = fakeBin;
+    }
+
+    const bridge = new PiBridge({ bin, cwd: dir, timeoutMs: 10_000 });
+    const out1 = await bridge.describeImages([imgPath]);
+    const out2 = await bridge.describeImages([imgPath], { prompt: "只读取右上角报错码" });
+    const out3 = await bridge.describeImages([imgPath], { prompt: "只读取右上角报错码" });
+
+    expect(out2).toBe(out3);
+    expect(out1).not.toBe(out2);
+
+    const calls = readFileSync(logPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => (JSON.parse(line) as { stdin: string }).stdin);
+    expect(calls).toHaveLength(2);
+    expect(calls[1]).toBe("只读取右上角报错码");
+  });
 });

@@ -9,6 +9,7 @@ import {
   saveNormalizedImage,
   type ImageFormat,
 } from "../image-normalize";
+import type { VideoCache } from "../video-cache";
 import {
   isVideoExtension,
   MAX_VIDEO_BYTES,
@@ -551,7 +552,10 @@ export async function downloadQQImage(rawUrl: string): Promise<string> {
   });
 }
 
-export async function downloadQQVideo(rawUrl: string): Promise<NormalizedVideoResult> {
+export async function downloadQQVideo(
+  rawUrl: string,
+  options?: { videoCache?: VideoCache; sessionId?: string }
+): Promise<NormalizedVideoResult> {
   const url = normalizeQQAttachmentUrl(rawUrl);
   if (!url) {
     throw new Error(`Invalid QQ video URL: ${rawUrl}`);
@@ -576,5 +580,7 @@ export async function downloadQQVideo(rawUrl: string): Promise<NormalizedVideoRe
     contentType: res.headers.get("content-type"),
     url,
     sourceLabel: "QQ",
+    videoCache: options?.videoCache,
+    sessionId: options?.sessionId,
   });
 }

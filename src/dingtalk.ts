@@ -19,8 +19,10 @@ import {
   type DingTalkRobotMessage,
 } from "./dingtalk-parser";
 import { MessageBatcher } from "./message-batcher";
+import { formatClockTime } from "./image-normalize";
 import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
+import type { VideoCache } from "./video-cache";
 import { VideoLimitError } from "./video-normalize";
 
 export {
@@ -51,6 +53,7 @@ export interface DingTalkBotOptions {
   agent: AgentBridge;
   systemPromptFile?: string;
   stickers?: StickerLibrary;
+  videoCache?: VideoCache;
   ownerIds?: readonly string[];
   debounceMs?: number;
 }
@@ -353,21 +356,33 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     const sendReply = createSendReply(meta);
     const downloadedImages: string[] = [];
     const subtitleBlocks: string[] = [];
+    const videoMetaLines: string[] = [];
     try {
       for (const code of downloadCodes) {
         downloadedImages.push(await downloadImage(code, meta.robotCode));
       }
       for (const code of videoDownloadCodes) {
-        const video = await downloadVideo(code, meta.robotCode);
+        const video = await downloadVideo(code, meta.robotCode, {
+          videoCache: options.videoCache,
+          sessionId: meta.sessionId,
+        });
         downloadedImages.push(...video.imagePaths);
         if (video.subtitleText) {
           subtitleBlocks.push(video.subtitleText);
         }
+        if (video.videoId) {
+          videoMetaLines.push(`- videoId=${video.videoId}, 时长 ${formatClockTime(video.durationSec)}`);
+        }
       }
-      const prompt =
+      const videoMetaContext =
+        videoMetaLines.length > 0
+          ? `[视频元信息（如需放大看某时间段细节，可调用 view_video_frames）]\n${videoMetaLines.join("\n")}`
+          : undefined;
+      const subtitleContext =
         subtitleBlocks.length > 0
-          ? `[视频内嵌字幕]\n${subtitleBlocks.join("\n---\n")}\n\n${basePrompt}`
-          : basePrompt;
+          ? `[视频内嵌字幕]\n${subtitleBlocks.join("\n---\n")}`
+          : undefined;
+      const prompt = [videoMetaContext, subtitleContext, basePrompt].filter(Boolean).join("\n\n");
       const reply = await options.agent.ask(meta.sessionId, prompt, {
         systemPromptFile: options.systemPromptFile,
         onProgress: sendReply,

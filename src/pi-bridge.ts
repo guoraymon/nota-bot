@@ -294,12 +294,24 @@ export class PiBridge implements AgentBridge {
     return task;
   }
 
-  private async describeImages(images: string[], signal?: AbortSignal): Promise<string> {
+  async describeImages(
+    images: string[],
+    options?: AbortSignal | { signal?: AbortSignal; prompt?: string }
+  ): Promise<string> {
+    const signal = options instanceof AbortSignal ? options : options?.signal;
+    const customPrompt =
+      options && !(options instanceof AbortSignal) ? options.prompt?.trim() : undefined;
+
     if (signal?.aborted) {
       throw new TaskAbortedError();
     }
 
-    const { prompt: visionPrompt, promptHash } = buildVisionPrompt(images);
+    const { prompt: visionPrompt, promptHash } = customPrompt
+      ? {
+          prompt: customPrompt,
+          promptHash: createHash("sha256").update(customPrompt).digest("hex").slice(0, 12),
+        }
+      : buildVisionPrompt(images);
     const cacheKey = this.hashImages(images, promptHash);
     const cached = this.visionCache.get(cacheKey);
     if (cached) {

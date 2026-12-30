@@ -30,6 +30,7 @@ import {
   MEMORY_TOOLS_PROMPT,
   PI_TOOL_BOUNDARY_PROMPT,
   SCHEDULE_TOOLS_PROMPT,
+  VIDEO_TOOLS_PROMPT,
 } from "./src/prompts";
 import { SafetyGuard } from "./src/safety";
 import { Scheduler } from "./src/scheduler/scheduler";
@@ -46,6 +47,8 @@ import {
   type CodeReviewToolTarget,
 } from "./src/tasks/code-review";
 import { createPromptTaskHandler } from "./src/tasks/prompt";
+import { VideoCache } from "./src/video-cache";
+import { createVideoTools } from "./src/video-tools";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
@@ -104,6 +107,8 @@ const memoryTurnRecorder = new MemoryTurnRecorder({ store: memoryStore });
 const memoryTools = createMemoryTools(memoryStore, () => undefined);
 const scheduleTools = createScheduleTools({ store: scheduleStore, scheduler, safety });
 const changelogTool = createChangelogTool();
+const videoCache = new VideoCache();
+const videoTools = createVideoTools({ cache: videoCache });
 
 function wrapPiWithTools(
   piMain: PiBridge,
@@ -194,6 +199,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     ...taskController.tools,
     ...memoryTools,
     ...scheduleTools,
+    ...videoTools.tools,
     changelogTool,
     ...(codeReviewTargets.length > 0
       ? [createCodeReviewTool({ agent: claude, targets: codeReviewTargets })]
@@ -220,9 +226,11 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       SCHEDULE_TOOLS_PROMPT,
       MEMORY_TOOLS_PROMPT,
       CHANGELOG_TOOL_PROMPT,
+      VIDEO_TOOLS_PROMPT,
       stickerPrompt
     ),
   });
+  videoTools.attachVision((images, opts) => piMain.describeImages(images, opts));
   taskController.attachMain(piMain, toolServer);
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
 
@@ -275,6 +283,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   const tools: McpToolDefinition[] = [
     ...memoryTools,
     ...scheduleTools,
+    ...videoTools.tools,
     changelogTool,
     ...(codeReviewClaude && codeReviewTargets.length > 0
       ? [createCodeReviewTool({ agent: codeReviewClaude, targets: codeReviewTargets })]
@@ -310,9 +319,11 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       SCHEDULE_TOOLS_PROMPT,
       MEMORY_TOOLS_PROMPT,
       CHANGELOG_TOOL_PROMPT,
+      VIDEO_TOOLS_PROMPT,
       stickerPrompt
     ),
   });
+  videoTools.attachVision((images, opts) => piMain.describeImages(images, opts));
   dreamAgent = piMain;
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
   agent = wrapPiWithTools(piMain, toolServer);
@@ -371,6 +382,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
       agent,
       systemPromptFile,
       stickers,
+      videoCache,
       ownerIds: config.owners?.qq,
       triggerNames,
       onGroupAmbientMessage: (entry) => {
@@ -403,6 +415,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
       agent,
       systemPromptFile,
       stickers,
+      videoCache,
       ownerIds: config.owners?.dingtalk,
     });
     deliveryRegistry.register("dingtalk", label, {

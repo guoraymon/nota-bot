@@ -2,6 +2,7 @@ import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { extractTitle, hasMarkdown, normalizeDingTalkMarkdown } from "./dingtalk-format";
 import { MEDIA_DIR, saveNormalizedImage } from "./image-normalize";
+import type { VideoCache } from "./video-cache";
 import {
   MAX_VIDEO_BYTES,
   saveNormalizedVideo,
@@ -182,7 +183,8 @@ export function createDingTalkOpenApiClient(
 
   async function downloadVideo(
     downloadCode: string,
-    robotCode: string
+    robotCode: string,
+    cacheCtx?: { videoCache?: VideoCache; sessionId?: string }
   ): Promise<NormalizedVideoResult> {
     const downloadUrl = await fetchDownloadUrl(downloadCode, robotCode);
     const fileRes = await fetchFn(downloadUrl, {
@@ -206,6 +208,8 @@ export function createDingTalkOpenApiClient(
       url: downloadUrl,
       dir: options.mediaDir,
       sourceLabel: "DingTalk",
+      videoCache: cacheCtx?.videoCache,
+      sessionId: cacheCtx?.sessionId,
     });
   }
 
