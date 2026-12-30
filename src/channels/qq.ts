@@ -702,6 +702,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       channel: "qq" as const,
       isGroup: meta.isGroup,
       userId: meta.authorId,
+      userName: meta.senderName,
       isOwner: ownerSet.has(meta.authorId),
       deliveryTarget,
     };
@@ -719,6 +720,10 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         },
         actor,
       });
+      if (!reply.trim()) {
+        console.log(`${scopeLabel} skipped reply (silent) for ${meta.senderName}`);
+        return;
+      }
       await sendReply(meta.sessionId, meta.replyTarget, reply);
       if (meta.isGroup && !isCommand) {
         if (meta.triggerKind === "ambient") {

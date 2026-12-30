@@ -8,6 +8,9 @@ import { ClaudeBridge } from "./src/claude-bridge";
 import { loadConfig } from "./src/config";
 import { OutboundDeliveryRegistry } from "./src/delivery";
 import { startDingTalkBot } from "./src/dingtalk";
+import { FavourMiddleware } from "./src/favour/middleware";
+import { FAVOUR_SYSTEM_PROMPT } from "./src/favour/rules";
+import { FavourStore } from "./src/favour/store";
 import { HostToolServer, type McpToolDefinition } from "./src/mcp/host-tool-server";
 import { ScopedFsGuard } from "./src/mcp/scoped-fs";
 import { MemorySnapshotInjector } from "./src/memory/injector";
@@ -91,6 +94,9 @@ stoppers.push(() => scheduleStore.close());
 
 const memoryStore = new MemoryStore();
 stoppers.push(() => memoryStore.close());
+const favourStore = new FavourStore();
+stoppers.push(() => favourStore.close());
+const favourMiddleware = new FavourMiddleware({ store: favourStore });
 const memoryInjector = new MemorySnapshotInjector({ store: memoryStore });
 const memoryTools = createMemoryTools(memoryStore, () => undefined);
 const scheduleTools = createScheduleTools({ store: scheduleStore, scheduler, safety });
@@ -225,6 +231,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     mcpServer: mcpEndpoint,
     workspacePrompt: joinPrompts(
       CHAT_CONVENTIONS_PROMPT,
+      FAVOUR_SYSTEM_PROMPT,
       HYBRID_MAIN_PROMPT,
       SCHEDULE_TOOLS_PROMPT,
       MEMORY_TOOLS_PROMPT,
@@ -265,6 +272,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     safety,
     workspacePrompt: joinPrompts(
       CHAT_CONVENTIONS_PROMPT,
+      FAVOUR_SYSTEM_PROMPT,
       allowedPaths.length > 0 ? CLAUDE_TOOL_BOUNDARY_PROMPT : undefined
     ),
   });
@@ -311,6 +319,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     mcpServer: mcpEndpoint,
     workspacePrompt: joinPrompts(
       CHAT_CONVENTIONS_PROMPT,
+      FAVOUR_SYSTEM_PROMPT,
       workspacePrompt,
       SCHEDULE_TOOLS_PROMPT,
       MEMORY_TOOLS_PROMPT,
@@ -322,6 +331,8 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   agent = wrapPiWithTools(piMain, toolServer);
   console.log("Using PiBridge");
 }
+
+agent = favourMiddleware.wrap(agent);
 
 for (const [idx, channel] of enabledChannels.entries()) {
   const label = channel.name ?? `${channel.type}#${idx + 1}`;

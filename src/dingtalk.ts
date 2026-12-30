@@ -361,10 +361,15 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
           isGroup: meta.isGroup,
           groupName: meta.groupName,
           userId: meta.userId,
+          userName: meta.senderName,
           isOwner: meta.isOwner,
           deliveryTarget: meta.deliveryTarget,
         },
       });
+      if (!reply.trim()) {
+        console.log(`${meta.logScope} skipped reply (silent) for ${meta.senderName}`);
+        return;
+      }
       await sendReply(reply);
     } catch (err) {
       console.error(`${meta.logScope} agent bridge error for ${meta.userId}:`, err);

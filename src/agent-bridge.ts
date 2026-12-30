@@ -75,6 +75,7 @@ export interface AgentActorContext {
   isGroup: boolean;
   groupName?: string;
   userId?: string;
+  userName?: string;
   isOwner?: boolean;
   deliveryTarget?: DeliveryTarget;
 }
