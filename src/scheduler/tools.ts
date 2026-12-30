@@ -13,6 +13,7 @@ import {
 import type { Scheduler } from "./scheduler";
 import type { ScheduleStore } from "./store";
 import type { DeliveryTarget, ScheduledJob, ScheduleRule } from "./types";
+import type { CnWorkdayCalendar } from "./workday-calendar";
 
 const MAX_ACTIVE_CHAT_JOBS_PER_SESSION = 10;
 const DEFAULT_HISTORY_LIMIT = 5;
@@ -25,6 +26,7 @@ const MAX_MULTI_RUN_OUTPUT_CHARS = 1500;
 export interface ScheduleToolsOptions {
   readonly store: ScheduleStore;
   readonly scheduler: Scheduler;
+  readonly workdayCalendar?: CnWorkdayCalendar;
   readonly safety?: SafetyGuard;
   readonly maxActivePerSession?: number;
   readonly clock?: () => number;
@@ -55,6 +57,9 @@ function parseRuleInput(raw: unknown): ScheduleRule {
     return { type: "at", at: String(obj.at ?? "").trim() };
   }
   if (obj.type === "cron") {
+    if (obj.workdaysOnly !== undefined && typeof obj.workdaysOnly !== "boolean") {
+      throw new Error("schedule.workdaysOnly must be a boolean");
+    }
     return {
       type: "cron",
       expr: String(obj.expr ?? "").trim(),
@@ -62,6 +67,7 @@ function parseRuleInput(raw: unknown): ScheduleRule {
         typeof obj.timezone === "string" && obj.timezone.trim()
           ? obj.timezone.trim()
           : DEFAULT_TIMEZONE,
+      ...(obj.workdaysOnly ? { workdaysOnly: true } : {}),
     };
   }
   throw new Error('schedule.type must be "cron" or "at"');
@@ -116,6 +122,9 @@ function canMutateJob(job: ScheduledJob, ctx: McpTurnContext): boolean {
 export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefinition[] {
   const maxActive = options.maxActivePerSession ?? MAX_ACTIVE_CHAT_JOBS_PER_SESSION;
   const clock = options.clock ?? (() => Date.now());
+  const isWorkday = options.workdayCalendar
+    ? (ts: number, tz: string) => options.workdayCalendar!.isWorkdayAt(ts, tz)
+    : undefined;
 
   return [
     {
@@ -133,11 +142,16 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           schedule: {
             type: "object",
             description:
-              'Schedule rule: { "type": "cron", "expr": "30 9 * * *", "timezone": "Asia/Shanghai" } or { "type": "at", "at": "2026-12-30T09:30:00+08:00" }.',
+              'Schedule rule: { "type": "cron", "expr": "30 9 * * *", "timezone": "Asia/Shanghai", "workdaysOnly": true } or { "type": "at", "at": "2026-12-30T09:30:00+08:00" }.',
             properties: {
               type: { type: "string", enum: ["cron", "at"] },
               expr: { type: "string", description: "5-field cron expression (required for cron)." },
               timezone: { type: "string", description: "IANA timezone, defaults to host timezone." },
+              workdaysOnly: {
+                type: "boolean",
+                description:
+                  "If true (cron only), run only on China statutory workdays (skipping weekends and holidays, including makeup workdays).",
+              },
               at: { type: "string", description: "ISO 8601 datetime string (required for at)." },
             },
             required: ["type"],
@@ -174,7 +188,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
         let promptCfg: { prompt: string; systemPromptFile?: string };
         try {
           rule = parseRuleInput(args.schedule);
-          validateRule(rule, { now });
+          validateRule(rule, { now, isWorkday });
           promptCfg = validatePromptTaskConfig(
             { prompt: args.prompt, systemPromptFile: ctx.systemPromptFile },
             options.safety
@@ -183,7 +197,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           return `创建失败：${err instanceof Error ? err.message : String(err)}`;
         }
 
-        const next = nextRunAt(rule, now);
+        const next = nextRunAt(rule, now, isWorkday);
         const job: ScheduledJob = {
           id: generateJobId(),
           name,
@@ -209,7 +223,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
         options.scheduler.reschedule();
 
         const tz = rule.type === "cron" ? rule.timezone : DEFAULT_TIMEZONE;
-        const preview = upcomingRuns(rule, now, 3).map((ts) => formatTs(ts, tz));
+        const preview = upcomingRuns(rule, now, 3, isWorkday).map((ts) => formatTs(ts, tz));
         return [
           `已创建定时任务 (${job.id})「${job.name}」`,
           `- 规则：${formatScheduleRule(rule)}`,
@@ -368,6 +382,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
               type: { type: "string", enum: ["cron", "at"] },
               expr: { type: "string" },
               timezone: { type: "string" },
+              workdaysOnly: { type: "boolean" },
               at: { type: "string" },
             },
             required: ["type"],
@@ -406,7 +421,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           }
           if (args.schedule !== undefined) {
             schedule = parseRuleInput(args.schedule);
-            validateRule(schedule, { now });
+            validateRule(schedule, { now, isWorkday });
           }
           if (args.prompt !== undefined) {
             const validated = validatePromptTaskConfig(
@@ -425,7 +440,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           return `修改失败：${err instanceof Error ? err.message : String(err)}`;
         }
 
-        const next = state === "active" ? nextRunAt(schedule, now) : undefined;
+        const next = state === "active" ? nextRunAt(schedule, now, isWorkday) : undefined;
         options.store.saveJob({
           ...job,
           name,

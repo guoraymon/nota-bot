@@ -34,7 +34,7 @@ export const HYBRID_MAIN_PROMPT = [
 export const SCHEDULE_TOOLS_PROMPT = [
   "## 定时任务与代码审查工具说明",
   "当用户要求定时提醒或周期播报时，可使用 `schedule_create` / `schedule_list` / `schedule_history` / `schedule_update` / `schedule_delete` / `schedule_run` 管理当前会话的定时任务。",
-  "创建定时任务时，`prompt` 必须自包含（运行时没有聊天历史）；创建成功后务必用自然语言向用户复述任务内容、执行时间与时区。",
+  "创建定时任务时，`prompt` 必须自包含（运行时没有聊天历史）；若用户要求仅工作日/跳过法定节假日运行，`schedule` 中传 `workdaysOnly: true`（自动按中国法定节假日与调休补班计算）；创建成功后务必用自然语言向用户复述任务内容、执行时间与时区。",
   "修改或删除任务前先调用 `schedule_list` 确认任务 ID，不要猜测。",
   "当用户询问定时任务最近跑了什么、运行结果、是否静默或失败原因时，先用 `schedule_list`（查已完成的一次性任务时传 `includeArchived: true`）确认任务 ID，再调用 `schedule_history` 查询运行记录。",
   "当用户要求审查某个已配置仓库前一天、指定日期或指定范围的提交是否有严重问题时，优先调用 `run_code_review`（会先 fetch 远端分支并用严格事故拦截标准只读审查，查完直接推送结果）；不要用 `ask_code_assistant` 代替。",

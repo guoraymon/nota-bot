@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   AT_GRACE_MS,
+  formatScheduleRule,
   graceWindow,
   MINUTE_MS,
   nextRunAt,
@@ -128,5 +129,51 @@ describe("scheduler rules", () => {
       missed: 1,
       next: undefined,
     });
+  });
+
+  test("supports workdaysOnly skipping weekends/holidays and honoring makeup workdays", () => {
+    const rule: ScheduleRule = {
+      type: "cron",
+      expr: "30 9 * * *",
+      timezone: "Asia/Shanghai",
+      workdaysOnly: true,
+    };
+    expect(formatScheduleRule(rule)).toBe('cron "30 9 * * *" (Asia/Shanghai，仅法定工作日)');
+
+    // 2026-01-01 (Thu) & 2026-01-02 (Fri) off, 2026-01-03 (Sat) off, 2026-01-04 (Sun) makeup workday
+    const offDates = new Set(["2026-01-01", "2026-01-02", "2026-01-03"]);
+    const makeupDates = new Set(["2026-01-04"]);
+    const checker = (ts: number, tz: string) => {
+      const dateStr = new Intl.DateTimeFormat("en-CA", {
+        timeZone: tz,
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date(ts));
+      if (offDates.has(dateStr)) return false;
+      if (makeupDates.has(dateStr)) return true;
+      const dow = new Date(ts).getUTCDay();
+      return dow >= 1 && dow <= 5;
+    };
+
+    const dec31Before = Date.parse("2025-12-31T01:00:00Z"); // 09:00 CST Wed
+    expect(upcomingRuns(rule, dec31Before, 3, checker)).toEqual([
+      Date.parse("2025-12-31T01:30:00Z"), // Wed
+      Date.parse("2026-01-04T01:30:00Z"), // Sun makeup workday
+      Date.parse("2026-01-05T01:30:00Z"), // Mon
+    ]);
+
+    // Impossible rule: Saturday-only with default Mon–Fri checker
+    expect(() =>
+      validateRule(
+        {
+          type: "cron",
+          expr: "30 9 * * 6",
+          timezone: "Asia/Shanghai",
+          workdaysOnly: true,
+        },
+        { now: dec31Before }
+      )
+    ).toThrow(/no upcoming workday/);
   });
 });

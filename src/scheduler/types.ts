@@ -1,5 +1,10 @@
 export type ScheduleRule =
-  | { readonly type: "cron"; readonly expr: string; readonly timezone: string }
+  | {
+      readonly type: "cron";
+      readonly expr: string;
+      readonly timezone: string;
+      readonly workdaysOnly?: boolean;
+    }
   | { readonly type: "at"; readonly at: string };
 
 export type DeliveryTarget =

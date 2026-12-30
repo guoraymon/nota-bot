@@ -37,6 +37,7 @@ import { Scheduler } from "./src/scheduler/scheduler";
 import { ScheduleStore } from "./src/scheduler/store";
 import { createScheduleTools } from "./src/scheduler/tools";
 import type { DeliveryTarget } from "./src/scheduler/types";
+import { CnWorkdayCalendar } from "./src/scheduler/workday-calendar";
 import { SessionHistoryReader } from "./src/session-history";
 import { StickerLibrary } from "./src/stickers";
 import { createTaskAgentController } from "./src/task-agent";
@@ -90,9 +91,11 @@ const stoppers: Array<() => void | Promise<void>> = [];
 
 const deliveryRegistry = new OutboundDeliveryRegistry();
 const scheduleStore = new ScheduleStore();
+const workdayCalendar = new CnWorkdayCalendar();
 const scheduler = new Scheduler({
   store: scheduleStore,
   delivery: deliveryRegistry,
+  workdayCalendar,
 });
 stoppers.push(() => scheduler.stop());
 stoppers.push(() => scheduleStore.close());
@@ -105,7 +108,12 @@ const favourMiddleware = new FavourMiddleware({ store: favourStore });
 const memoryInjector = new MemorySnapshotInjector({ store: memoryStore });
 const memoryTurnRecorder = new MemoryTurnRecorder({ store: memoryStore });
 const memoryTools = createMemoryTools(memoryStore, () => undefined);
-const scheduleTools = createScheduleTools({ store: scheduleStore, scheduler, safety });
+const scheduleTools = createScheduleTools({
+  store: scheduleStore,
+  scheduler,
+  workdayCalendar,
+  safety,
+});
 const changelogTool = createChangelogTool();
 const videoCache = new VideoCache();
 const videoTools = createVideoTools({ cache: videoCache });
@@ -434,7 +442,9 @@ if (codeReviewClaude) {
 }
 
 if (config.schedules && config.schedules.length > 0) {
-  scheduleStore.syncConfigJobs(config.schedules);
+  scheduleStore.syncConfigJobs(config.schedules, Date.now(), (ts, tz) =>
+    workdayCalendar.isWorkdayAt(ts, tz)
+  );
   console.log(`Synced ${config.schedules.length} config schedule(s).`);
 }
 scheduler.start();

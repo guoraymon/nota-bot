@@ -1,7 +1,7 @@
 import { Database } from "bun:sqlite";
 import { mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { DEFAULT_JOB_TIMEOUT_MS, nextRunAt, RUN_HISTORY_LIMIT } from "./rules";
+import { DEFAULT_JOB_TIMEOUT_MS, nextRunAt, RUN_HISTORY_LIMIT, type WorkdayChecker } from "./rules";
 import type {
   ConfigScheduledJobSpec,
   DeliveryTarget,
@@ -28,6 +28,7 @@ interface JobRow {
   schedule_type: string;
   cron_expr: string | null;
   timezone: string | null;
+  workdays_only: number | null;
   run_at: string | null;
   timeout_ms: number;
   state: string;
@@ -77,6 +78,7 @@ function rowToJob(row: JobRow): ScheduledJob {
           type: "cron",
           expr: row.cron_expr ?? "",
           timezone: row.timezone ?? "Asia/Shanghai",
+          ...(row.workdays_only === 1 ? { workdaysOnly: true } : {}),
         };
 
   let taskConfig: Record<string, unknown> = {};
@@ -155,7 +157,11 @@ function schedulesEqual(a: ScheduleRule, b: ScheduleRule): boolean {
     return a.at === b.at;
   }
   if (a.type === "cron" && b.type === "cron") {
-    return a.expr.trim() === b.expr.trim() && a.timezone === b.timezone;
+    return (
+      a.expr.trim() === b.expr.trim() &&
+      a.timezone === b.timezone &&
+      Boolean(a.workdaysOnly) === Boolean(b.workdaysOnly)
+    );
   }
   return false;
 }
@@ -188,6 +194,7 @@ export class ScheduleStore {
         schedule_type TEXT NOT NULL,
         cron_expr TEXT,
         timezone TEXT,
+        workdays_only INTEGER NOT NULL DEFAULT 0,
         run_at TEXT,
         timeout_ms INTEGER NOT NULL,
         state TEXT NOT NULL,
@@ -227,6 +234,15 @@ export class ScheduleStore {
       CREATE INDEX IF NOT EXISTS idx_runs_running
         ON scheduled_runs (status);
     `);
+
+    const cols = this.db.query("PRAGMA table_info(scheduled_jobs)").all() as Array<{
+      name: string;
+    }>;
+    if (!cols.some((c) => c.name === "workdays_only")) {
+      this.db.exec(
+        "ALTER TABLE scheduled_jobs ADD COLUMN workdays_only INTEGER NOT NULL DEFAULT 0;"
+      );
+    }
   }
 
   getJob(id: string): ScheduledJob | undefined {
@@ -269,14 +285,14 @@ export class ScheduleStore {
         INSERT INTO scheduled_jobs (
           id, name, source, task_type, task_config_json,
           session_id, creator_user_id, targets_json,
-          schedule_type, cron_expr, timezone, run_at,
+          schedule_type, cron_expr, timezone, workdays_only, run_at,
           timeout_ms, state, disabled_reason,
           next_run_at, last_run_at, last_status, last_result_summary,
           consecutive_failures, state_json, created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?,
           ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?, ?,
           ?, ?, ?, ?
@@ -292,6 +308,7 @@ export class ScheduleStore {
           schedule_type = excluded.schedule_type,
           cron_expr = excluded.cron_expr,
           timezone = excluded.timezone,
+          workdays_only = excluded.workdays_only,
           run_at = excluded.run_at,
           timeout_ms = excluded.timeout_ms,
           state = excluded.state,
@@ -317,6 +334,7 @@ export class ScheduleStore {
         job.schedule.type,
         job.schedule.type === "cron" ? job.schedule.expr.trim() : null,
         job.schedule.type === "cron" ? job.schedule.timezone : null,
+        job.schedule.type === "cron" && job.schedule.workdaysOnly ? 1 : 0,
         job.schedule.type === "at" ? job.schedule.at : null,
         job.timeoutMs,
         job.state,
@@ -348,7 +366,11 @@ export class ScheduleStore {
    * - Preserves runtime stateData, history, lastRunAt/status/summary, consecutiveFailures, and manual pause.
    * - Removes stale config jobs no longer present in `specs`; chat jobs are untouched.
    */
-  syncConfigJobs(specs: readonly ConfigScheduledJobSpec[], now = Date.now()): void {
+  syncConfigJobs(
+    specs: readonly ConfigScheduledJobSpec[],
+    now = Date.now(),
+    isWorkday?: WorkdayChecker
+  ): void {
     const tx = this.db.transaction(() => {
       const existingConfigJobs = this.listJobs({ source: "config" });
       const existingById = new Map(existingConfigJobs.map((j) => [j.id, j]));
@@ -371,7 +393,7 @@ export class ScheduleStore {
             schedule: spec.schedule,
             timeoutMs,
             state,
-            nextRunAt: state === "active" ? nextRunAt(spec.schedule, now) : undefined,
+            nextRunAt: state === "active" ? nextRunAt(spec.schedule, now, isWorkday) : undefined,
             consecutiveFailures: 0,
             createdAt: now,
             updatedAt: now,
@@ -392,7 +414,7 @@ export class ScheduleStore {
         const next =
           state === "active"
             ? scheduleChanged || prev.nextRunAt === undefined
-              ? nextRunAt(spec.schedule, now)
+              ? nextRunAt(spec.schedule, now, isWorkday)
               : prev.nextRunAt
             : undefined;
 

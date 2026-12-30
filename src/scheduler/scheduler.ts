@@ -1,6 +1,6 @@
 import { randomBytes } from "node:crypto";
 import type { OutboundDeliveryRegistry } from "../delivery";
-import { MAX_CONSECUTIVE_FAILURES, nextRunAt, resolveDue } from "./rules";
+import { MAX_CONSECUTIVE_FAILURES, nextRunAt, resolveDue, type WorkdayChecker } from "./rules";
 import type { ScheduleStore } from "./store";
 import type {
   ScheduledJob,
@@ -9,6 +9,7 @@ import type {
   TaskExecutionContext,
   TaskHandler,
 } from "./types";
+import type { CnWorkdayCalendar } from "./workday-calendar";
 
 const MAX_SUMMARY_CHARS = 1500;
 const MAX_OUTPUT_CHARS = 8000;
@@ -23,6 +24,7 @@ export interface SchedulerLogger {
 export interface SchedulerOptions {
   store: ScheduleStore;
   delivery: OutboundDeliveryRegistry;
+  workdayCalendar?: CnWorkdayCalendar;
   clock?: () => number;
   maxPollIntervalMs?: number;
   logger?: SchedulerLogger;
@@ -40,6 +42,8 @@ function truncate(text: string, maxChars: number): string {
 export class Scheduler {
   private readonly store: ScheduleStore;
   private readonly delivery: OutboundDeliveryRegistry;
+  private readonly workdayCalendar?: CnWorkdayCalendar;
+  private readonly isWorkday?: WorkdayChecker;
   private readonly clock: () => number;
   private readonly maxPollIntervalMs: number;
   private readonly logger: SchedulerLogger;
@@ -52,6 +56,10 @@ export class Scheduler {
   constructor(options: SchedulerOptions) {
     this.store = options.store;
     this.delivery = options.delivery;
+    this.workdayCalendar = options.workdayCalendar;
+    this.isWorkday = options.workdayCalendar
+      ? (ts, tz) => options.workdayCalendar!.isWorkdayAt(ts, tz)
+      : undefined;
     this.clock = options.clock ?? (() => Date.now());
     this.maxPollIntervalMs = options.maxPollIntervalMs ?? 60_000;
     this.logger = options.logger ?? console;
@@ -69,7 +77,48 @@ export class Scheduler {
     if (this.started) return;
     this.started = true;
     this.recoverInterruptedRuns();
+    this.warmWorkdayCalendar();
     void this.tick();
+  }
+
+  /** Recompute `nextRunAt` for all active `workdaysOnly` cron jobs after calendar updates. */
+  recomputeWorkdayJobs(): number {
+    const now = this.clock();
+    const activeJobs = this.store.listJobs({ state: "active" });
+    let updatedCount = 0;
+
+    for (const job of activeJobs) {
+      if (job.schedule.type !== "cron" || !job.schedule.workdaysOnly) continue;
+      const next = nextRunAt(job.schedule, now, this.isWorkday);
+      if (next !== job.nextRunAt) {
+        this.store.saveJob({
+          ...job,
+          nextRunAt: next,
+          updatedAt: now,
+        });
+        updatedCount += 1;
+      }
+    }
+
+    if (updatedCount > 0) {
+      this.reschedule();
+    }
+    return updatedCount;
+  }
+
+  private warmWorkdayCalendar(): void {
+    if (!this.workdayCalendar) return;
+    const year = new Date(this.clock()).getUTCFullYear();
+    void this.workdayCalendar
+      .ensureYears([year, year + 1])
+      .then((updated) => {
+        if (updated) {
+          this.recomputeWorkdayJobs();
+        }
+      })
+      .catch((err) => {
+        this.logger.warn("[Scheduler] workday calendar refresh failed:", err);
+      });
   }
 
   async stop(): Promise<void> {
@@ -104,6 +153,7 @@ export class Scheduler {
   }
 
   async tick(): Promise<void> {
+    this.warmWorkdayCalendar();
     const now = this.clock();
     const dueJobs = this.store.listDueJobs(now);
 
@@ -111,7 +161,7 @@ export class Scheduler {
       const due = job.nextRunAt;
       if (due === undefined) continue;
 
-      const resolution = resolveDue(job.schedule, due, now);
+      const resolution = resolveDue(job.schedule, due, now, this.isWorkday);
       if (resolution.missed > 0) {
         this.store.saveRun({
           id: generateRunId(),
@@ -228,7 +278,7 @@ export class Scheduler {
       throw new Error(`Scheduled job not found: ${jobId}`);
     }
     const now = this.clock();
-    const next = nextRunAt(job.schedule, now);
+    const next = nextRunAt(job.schedule, now, this.isWorkday);
     if (job.schedule.type === "at" && next === undefined) {
       throw new Error("Cannot resume an expired one-shot job");
     }

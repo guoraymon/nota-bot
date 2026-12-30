@@ -59,7 +59,8 @@
       "schedule": {
         "type": "cron",
         "expr": "30 9 * * *",
-        "timezone": "Asia/Shanghai"
+        "timezone": "Asia/Shanghai",
+        "workdaysOnly": true
       },
       "timeoutMs": 600000,
       "targets": [

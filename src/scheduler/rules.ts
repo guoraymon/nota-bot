@@ -1,5 +1,13 @@
 import { Cron } from "croner";
 import type { ScheduleRule } from "./types";
+import { formatDateInTimeZone, isStandardWeekday } from "./workday-calendar";
+
+export type WorkdayChecker = (timestamp: number, timeZone: string) => boolean;
+
+export const defaultIsWorkday: WorkdayChecker = (timestamp, timeZone) =>
+  isStandardWeekday(formatDateInTimeZone(timestamp, timeZone));
+
+const MAX_WORKDAY_SKIP_ITERATIONS = 400;
 
 export const MAX_CONSECUTIVE_FAILURES = 3;
 export const RUN_HISTORY_LIMIT = 100;
@@ -15,6 +23,8 @@ export interface ValidateRuleOptions {
   minIntervalMs?: number;
   /** Optional reference timestamp; when provided, `at` rules must be strictly in the future. */
   now?: number;
+  /** Optional workday checker for `workdaysOnly` cron rules (defaults to Mon–Fri). */
+  isWorkday?: WorkdayChecker;
 }
 
 /**
@@ -80,26 +90,55 @@ export function validateRule(rule: ScheduleRule, options: ValidateRuleOptions = 
       prev = next;
     }
   }
+  if (rule.workdaysOnly) {
+    const firstWorkday = nextRunAt(rule, options.now ?? Date.now(), options.isWorkday);
+    if (firstWorkday === undefined) {
+      throw new Error(`Cron expression "${rule.expr}" has no upcoming workday runs`);
+    }
+  }
 }
 
 /** Return the next trigger timestamp strictly after `after`, or undefined if none exists. */
-export function nextRunAt(rule: ScheduleRule, after: number): number | undefined {
+export function nextRunAt(
+  rule: ScheduleRule,
+  after: number,
+  isWorkday?: WorkdayChecker
+): number | undefined {
   if (rule.type === "at") {
     const at = Date.parse(rule.at);
     return Number.isFinite(at) && at > after ? at : undefined;
   }
-  return new Cron(rule.expr.trim(), { timezone: rule.timezone, paused: true })
-    .nextRun(new Date(after))
-    ?.getTime();
+  const cron = new Cron(rule.expr.trim(), { timezone: rule.timezone, paused: true });
+  if (!rule.workdaysOnly) {
+    return cron.nextRun(new Date(after))?.getTime();
+  }
+  const checker = isWorkday ?? defaultIsWorkday;
+  let cursor = after;
+  for (let i = 0; i < MAX_WORKDAY_SKIP_ITERATIONS; i++) {
+    const next = cron.nextRun(new Date(cursor))?.getTime();
+    if (next === undefined) {
+      return undefined;
+    }
+    if (checker(next, rule.timezone)) {
+      return next;
+    }
+    cursor = next;
+  }
+  return undefined;
 }
 
 /** Return up to `count` upcoming trigger timestamps strictly after `after`. */
-export function upcomingRuns(rule: ScheduleRule, after: number, count: number): number[] {
+export function upcomingRuns(
+  rule: ScheduleRule,
+  after: number,
+  count: number,
+  isWorkday?: WorkdayChecker
+): number[] {
   const runs: number[] = [];
-  let cursor = nextRunAt(rule, after);
+  let cursor = nextRunAt(rule, after, isWorkday);
   while (cursor !== undefined && runs.length < count) {
     runs.push(cursor);
-    cursor = nextRunAt(rule, cursor);
+    cursor = nextRunAt(rule, cursor, isWorkday);
   }
   return runs;
 }
@@ -110,9 +149,10 @@ export function upcomingRuns(rule: ScheduleRule, after: number, count: number): 
  */
 export function graceWindow(
   rule: Extract<ScheduleRule, { type: "cron" }>,
-  slot: number
+  slot: number,
+  isWorkday?: WorkdayChecker
 ): number {
-  const next = nextRunAt(rule, slot) ?? slot;
+  const next = nextRunAt(rule, slot, isWorkday) ?? slot;
   return Math.min(Math.max((next - slot) / 2, 2 * MINUTE_MS), 120 * MINUTE_MS);
 }
 
@@ -125,7 +165,8 @@ export function graceWindow(
 export function resolveDue(
   rule: ScheduleRule,
   due: number,
-  now: number
+  now: number,
+  isWorkday?: WorkdayChecker
 ): { readonly run: boolean; readonly missed: number; readonly next: number | undefined } {
   if (rule.type === "at") {
     const run = now - due <= AT_GRACE_MS;
@@ -134,17 +175,20 @@ export function resolveDue(
 
   let latest = due;
   let slots = 1;
-  for (let cursor = nextRunAt(rule, due); cursor !== undefined && cursor <= now; ) {
+  for (
+    let cursor = nextRunAt(rule, due, isWorkday);
+    cursor !== undefined && cursor <= now;
+  ) {
     latest = cursor;
     slots += 1;
-    cursor = nextRunAt(rule, cursor);
+    cursor = nextRunAt(rule, cursor, isWorkday);
   }
 
-  const run = now - latest <= graceWindow(rule, latest);
+  const run = now - latest <= graceWindow(rule, latest, isWorkday);
   return {
     run,
     missed: slots - (run ? 1 : 0),
-    next: nextRunAt(rule, now),
+    next: nextRunAt(rule, now, isWorkday),
   };
 }
 
@@ -153,5 +197,5 @@ export function formatScheduleRule(rule: ScheduleRule): string {
   if (rule.type === "at") {
     return `一次性 ${rule.at}`;
   }
-  return `cron "${rule.expr}" (${rule.timezone})`;
+  return `cron "${rule.expr}" (${rule.timezone}${rule.workdaysOnly ? "，仅法定工作日" : ""})`;
 }

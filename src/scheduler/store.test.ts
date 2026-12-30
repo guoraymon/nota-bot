@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { RUN_HISTORY_LIMIT } from "./rules";
 import { ScheduleStore } from "./store";
 import type { ScheduledJob } from "./types";
@@ -132,6 +136,99 @@ describe("ScheduleStore", () => {
       expect(store.getJob("chat_1")).toBeDefined();
     } finally {
       store.close();
+    }
+  });
+
+  test("persists workdaysOnly, migrates legacy DB without workdays_only column, and recomputes on sync", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-bot-store-"));
+    const dbPath = join(dir, "legacy.db");
+    try {
+      // Simulate a legacy DB created before workdays_only existed.
+      const legacyDb = new Database(dbPath);
+      legacyDb.exec(`
+        CREATE TABLE scheduled_jobs (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          source TEXT NOT NULL,
+          task_type TEXT NOT NULL,
+          task_config_json TEXT NOT NULL DEFAULT '{}',
+          session_id TEXT,
+          creator_user_id TEXT,
+          targets_json TEXT NOT NULL DEFAULT '[]',
+          schedule_type TEXT NOT NULL,
+          cron_expr TEXT,
+          timezone TEXT,
+          run_at TEXT,
+          timeout_ms INTEGER NOT NULL,
+          state TEXT NOT NULL,
+          disabled_reason TEXT,
+          next_run_at INTEGER,
+          last_run_at INTEGER,
+          last_status TEXT,
+          last_result_summary TEXT,
+          consecutive_failures INTEGER NOT NULL DEFAULT 0,
+          state_json TEXT,
+          created_at INTEGER NOT NULL,
+          updated_at INTEGER NOT NULL
+        );
+      `);
+      legacyDb.close();
+
+      const store = new ScheduleStore({ dbPath });
+      try {
+        // Friday 2026-12-25 10:00 CST (02:00Z)
+        const friAfter = Date.parse("2026-12-25T02:00:00Z");
+        store.syncConfigJobs(
+          [
+            {
+              id: "review_1",
+              name: "Review",
+              type: "code_review",
+              schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
+              targets: [],
+              config: {},
+            },
+          ],
+          friAfter
+        );
+        expect(store.getJob("review_1")?.nextRunAt).toBe(Date.parse("2026-12-26T01:30:00Z")); // Sat
+
+        // Toggle workdaysOnly on -> scheduleChanged triggers recompute to Monday 2026-12-28
+        store.syncConfigJobs(
+          [
+            {
+              id: "review_1",
+              name: "Review",
+              type: "code_review",
+              schedule: {
+                type: "cron",
+                expr: "30 9 * * *",
+                timezone: "Asia/Shanghai",
+                workdaysOnly: true,
+              },
+              targets: [],
+              config: {},
+            },
+          ],
+          friAfter
+        );
+        const migrated = store.getJob("review_1")!;
+        expect(migrated.schedule).toEqual({
+          type: "cron",
+          expr: "30 9 * * *",
+          timezone: "Asia/Shanghai",
+          workdaysOnly: true,
+        });
+        expect(migrated.nextRunAt).toBe(Date.parse("2026-12-28T01:30:00Z")); // Mon
+      } finally {
+        store.close();
+      }
+    } finally {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Windows SQLite WAL handles may take a tick to release on temp cleanup.
+      }
     }
   });
 });

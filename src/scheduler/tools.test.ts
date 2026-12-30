@@ -355,4 +355,60 @@ describe("schedule MCP tools", () => {
       store.close();
     }
   });
+
+  test("schedule_create and schedule_update support workdaysOnly", async () => {
+    // Friday 2026-12-25 10:00 CST (02:00Z)
+    const now = Date.parse("2026-12-25T02:00:00Z");
+    const store = new ScheduleStore({ dbPath: ":memory:" });
+    const delivery = new OutboundDeliveryRegistry();
+    delivery.register("dingtalk", "main", { async send() {} });
+    const scheduler = new Scheduler({
+      store,
+      delivery,
+      clock: () => now,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const tools = createScheduleTools({ store, scheduler, clock: () => now });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    try {
+      const ctx = makeCtx();
+      const createRes = await byName.get("schedule_create")!.handler(
+        {
+          name: "工作日站会",
+          schedule: {
+            type: "cron",
+            expr: "30 9 * * *",
+            timezone: "Asia/Shanghai",
+            workdaysOnly: true,
+          },
+          prompt: "站会提醒",
+        },
+        ctx
+      );
+      expect(createRes).toContain("仅法定工作日");
+      expect(createRes).toContain("2026/12/28"); // Skips Sat 26 & Sun 27
+      const idMatch = createRes.match(/\((job_[0-9a-f]+)\)/);
+      const jobId = idMatch![1]!;
+
+      const listRes = await byName.get("schedule_list")!.handler({}, ctx);
+      expect(listRes).toContain("仅法定工作日");
+
+      const updateRes = await byName.get("schedule_update")!.handler(
+        {
+          id: jobId,
+          schedule: {
+            type: "cron",
+            expr: "30 9 * * *",
+            timezone: "Asia/Shanghai",
+            workdaysOnly: false,
+          },
+        },
+        ctx
+      );
+      expect(updateRes).toContain("2026/12/26"); // Back to Saturday
+    } finally {
+      await scheduler.stop();
+      store.close();
+    }
+  });
 });

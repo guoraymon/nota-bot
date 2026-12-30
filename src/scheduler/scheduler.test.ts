@@ -1,9 +1,13 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { OutboundDeliveryRegistry } from "../delivery";
 import { AT_GRACE_MS, MINUTE_MS } from "./rules";
 import { Scheduler } from "./scheduler";
 import { ScheduleStore } from "./store";
 import type { ScheduledJob, TaskHandler } from "./types";
+import { CnWorkdayCalendar } from "./workday-calendar";
 
 const SILENT_LOGGER = {
   log: () => {},
@@ -395,6 +399,71 @@ describe("Scheduler", () => {
     } finally {
       await env.scheduler.stop();
       env.store.close();
+    }
+  });
+
+  test("recomputes workdaysOnly jobs when CnWorkdayCalendar loads holiday/makeup data", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-bot-sched-wd-"));
+    const store = new ScheduleStore({ dbPath: ":memory:" });
+    const delivery = new OutboundDeliveryRegistry();
+    delivery.register("dingtalk", "main", { async send() {} });
+
+    // 2025-12-31 10:00 CST (02:00Z) Wed
+    const now = Date.parse("2025-12-31T02:00:00Z");
+    const calendar = new CnWorkdayCalendar({
+      cacheDir: dir,
+      clock: () => now,
+      logger: { log: () => {}, warn: () => {} },
+      fetchFn: async (url) => {
+        if (url.includes("2026.json")) {
+          return new Response(
+            JSON.stringify({
+              year: 2026,
+              days: [
+                { name: "元旦", date: "2026-01-01", isOffDay: true },
+                { name: "元旦", date: "2026-01-02", isOffDay: true },
+                { name: "元旦", date: "2026-01-03", isOffDay: true },
+                { name: "元旦", date: "2026-01-04", isOffDay: false },
+              ],
+            }),
+            { status: 200 }
+          );
+        }
+        return new Response("Not Found", { status: 404 });
+      },
+    });
+    const scheduler = new Scheduler({
+      store,
+      delivery,
+      workdayCalendar: calendar,
+      clock: () => now,
+      logger: SILENT_LOGGER,
+    });
+
+    try {
+      // Initially without 2026 data, nextRunAt falls back to Thu 2026-01-01.
+      store.saveJob(
+        makeJob({
+          id: "wd_job",
+          schedule: {
+            type: "cron",
+            expr: "30 9 * * *",
+            timezone: "Asia/Shanghai",
+            workdaysOnly: true,
+          },
+          nextRunAt: Date.parse("2026-01-01T01:30:00Z"),
+        })
+      );
+
+      expect(await calendar.ensureYear(2026)).toBe(true);
+      expect(scheduler.recomputeWorkdayJobs()).toBe(1);
+
+      // After loading 2026 holiday data, skips Jan 1-3 and lands on makeup Sunday Jan 4.
+      expect(store.getJob("wd_job")?.nextRunAt).toBe(Date.parse("2026-01-04T01:30:00Z"));
+    } finally {
+      await scheduler.stop();
+      store.close();
+      rmSync(dir, { recursive: true, force: true });
     }
   });
 });
