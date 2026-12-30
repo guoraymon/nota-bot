@@ -6,3 +6,4 @@ export * from "./video";
 export * from "./cache";
 export * from "./tools";
 export * from "./ingest";
+export * from "./prompts";

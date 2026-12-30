@@ -1,6 +1,7 @@
 import { rmSync } from "node:fs";
 import type { McpToolDefinition } from "../mcp/host-tool-server";
 import type { VideoCache } from "./cache";
+import { buildZoomVisionPrompt } from "./prompts";
 import { formatClockTime } from "./types";
 import { extractVideoZoomFrames } from "./video";
 
@@ -19,24 +20,6 @@ export interface VideoToolsOptions {
 export interface VideoToolsController {
   tools: McpToolDefinition[];
   attachVision(fn: VideoVisionFn): void;
-}
-
-function buildZoomVisionPrompt(
-  timestamps: readonly number[],
-  focus?: string
-): string {
-  const frameList = timestamps
-    .map((ts, idx) => `- 第 ${idx + 1} 张：${formatClockTime(ts)}（${ts.toFixed(1)}s）`)
-    .join("\n");
-  const lines = [
-    "请仔细查看以下按时间顺序截取的视频独立高清单帧：",
-    frameList,
-    "请客观、准确地提取画面中可见的关键文字、报错信息、弹窗文案、数值、按钮或界面状态变化；只陈述直接可见的事实，看不清的地方如实说明，不要臆测，也不要寒暄。",
-  ];
-  if (focus) {
-    lines.push(`本次重点关注：${focus}`);
-  }
-  return lines.join("\n");
 }
 
 export function createVideoTools(options: VideoToolsOptions): VideoToolsController {

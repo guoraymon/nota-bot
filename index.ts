@@ -30,7 +30,6 @@ import {
   MEMORY_TOOLS_PROMPT,
   PI_TOOL_BOUNDARY_PROMPT,
   SCHEDULE_TOOLS_PROMPT,
-  VIDEO_TOOLS_PROMPT,
 } from "./src/prompts";
 import { SafetyGuard } from "./src/safety";
 import { Scheduler } from "./src/scheduler/scheduler";
@@ -48,7 +47,7 @@ import {
   type CodeReviewToolTarget,
 } from "./src/tasks/code-review";
 import { createPromptTaskHandler } from "./src/tasks/prompt";
-import { createVideoTools, VideoCache } from "./src/media";
+import { createVideoTools, VIDEO_TOOLS_PROMPT, VideoCache } from "./src/media";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
