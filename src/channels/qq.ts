@@ -32,13 +32,16 @@ import {
   QQ_ALL_COMMANDS,
   QQ_PASSTHROUGH_COMMANDS,
   downloadQQImage,
+  downloadQQVideo,
   extractQQInput,
+  MAX_QQ_VIDEOS_PER_BATCH,
   mergeQQBatch,
   mergeQQImageUrls,
   normalizeQQMentions,
   resolveQQRawContent,
   type QQBatchItem,
 } from "./qq-parser";
+import { VideoLimitError } from "../video-normalize";
 
 export { QQ_PASSTHROUGH_COMMANDS };
 
@@ -445,6 +448,7 @@ interface PendingQQMeta {
 interface PendingGroupTurn {
   rawContent: string;
   imageUrls: string[];
+  videoUrls: string[];
   meta: PendingQQMeta;
 }
 
@@ -657,6 +661,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
   const dispatchBatch = async (
     rawContent: string,
     imageUrls: string[],
+    videoUrls: string[],
     meta: PendingQQMeta,
     batchCount = 1,
     batchMessageIds?: readonly string[]
@@ -676,6 +681,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         : undefined;
     const unreadContext = unread?.context;
     const effectiveImageUrls = mergeQQImageUrls(unread?.imageUrls ?? [], imageUrls);
+    const effectiveVideoUrls = videoUrls.slice(0, MAX_QQ_VIDEOS_PER_BATCH);
     const turnHint =
       meta.isGroup && !isCommand
         ? meta.triggerKind === "followup"
@@ -684,7 +690,6 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
             ? "[系统提示：你刚才旁听了群里这段公共闲聊（未 @ 你）。请像群里的熟悉搭档一样，自然、简短地冒泡接一句或回应大家的话题，不要生硬抢话或长篇大论。]"
             : undefined
         : undefined;
-    const prompt = [unreadContext, turnHint, basePrompt].filter(Boolean).join("\n\n");
     const scopeLabel = meta.isGroup
       ? `[${label} Group ${sanitizeQQSessionSegment(meta.replyTarget.targetId)}]`
       : `[${label} C2C]`;
@@ -692,9 +697,9 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     console.log(
       `${scopeLabel} ${meta.senderName}: ${rawContent}${
         effectiveImageUrls.length > 0 ? ` [${effectiveImageUrls.length} image(s)]` : ""
-      }${unreadContext ? " [+group context]" : ""}${kindTag}${
-        batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""
-      }`
+      }${effectiveVideoUrls.length > 0 ? ` [${effectiveVideoUrls.length} video(s)]` : ""}${
+        unreadContext ? " [+group context]" : ""
+      }${kindTag}${batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""}`
     );
 
     const deliveryTarget: Extract<DeliveryTarget, { channel: "qq" }> = {
@@ -715,10 +720,25 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     };
 
     const downloadedImages: string[] = [];
+    const subtitleBlocks: string[] = [];
     try {
       for (const url of effectiveImageUrls) {
         downloadedImages.push(await downloadQQImage(url));
       }
+      for (const url of effectiveVideoUrls) {
+        const video = await downloadQQVideo(url);
+        downloadedImages.push(...video.imagePaths);
+        if (video.subtitleText) {
+          subtitleBlocks.push(video.subtitleText);
+        }
+      }
+      const subtitleContext =
+        subtitleBlocks.length > 0
+          ? `[视频内嵌字幕]\n${subtitleBlocks.join("\n---\n")}`
+          : undefined;
+      const prompt = [unreadContext, subtitleContext, turnHint, basePrompt]
+        .filter(Boolean)
+        .join("\n\n");
       const reply = await agent.ask(meta.sessionId, prompt, {
         systemPromptFile,
         images: downloadedImages.length > 0 ? downloadedImages : undefined,
@@ -746,12 +766,10 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     } catch (err) {
       console.error(`${scopeLabel} agent bridge error for ${meta.authorId}:`, err);
       if (meta.triggerKind === "direct") {
+        const fallbackText =
+          err instanceof VideoLimitError ? err.message : "抱歉，处理消息时出错了，请稍后再试。";
         try {
-          await sendReplyTextOnly(
-            meta.sessionId,
-            meta.replyTarget,
-            "抱歉，处理消息时出错了，请稍后再试。"
-          );
+          await sendReplyTextOnly(meta.sessionId, meta.replyTarget, fallbackText);
         } catch (replyErr) {
           console.error(`${scopeLabel} failed to send error reply:`, replyErr);
         }
@@ -773,6 +791,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       await dispatchBatch(
         turn.rawContent,
         turn.imageUrls,
+        turn.videoUrls,
         turn.meta,
         count,
         turn.meta.messageIds
@@ -793,6 +812,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       await dispatchBatch(
         merged.rawContent,
         merged.imageUrls,
+        merged.videoUrls,
         { ...merged.latest, triggerKind: "direct", wasMentioned, isReplyToBot },
         items.length,
         batchMessageIds
@@ -930,7 +950,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
             : { delayMs: GROUP_COLD_DELAY_MS, maxWaitMs: GROUP_COLD_MAX_WAIT_MS };
         groupScheduler.schedule(
           sessionId,
-          { rawContent, imageUrls: parsed.imageUrls, meta },
+          { rawContent, imageUrls: parsed.imageUrls, videoUrls: parsed.videoUrls, meta },
           timing
         );
         return;
@@ -987,7 +1007,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
           conversationGate.reset(sessionId);
         }
       }
-      await dispatchBatch(rawContent, [], meta, 1, [msg.messageId]);
+      await dispatchBatch(rawContent, [], [], meta, 1, [msg.messageId]);
       return;
     }
 

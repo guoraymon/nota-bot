@@ -18,7 +18,9 @@ import { createQQLogger } from "./qq-logger";
 import {
   DEFAULT_QQ_BARE_MENTION_PROMPT,
   DEFAULT_QQ_IMAGE_ONLY_PROMPT,
+  DEFAULT_QQ_VIDEO_ONLY_PROMPT,
   MAX_QQ_IMAGES_PER_BATCH,
+  MAX_QQ_VIDEOS_PER_BATCH,
   detectQQImageFormat,
   extractQQInput,
   mergeQQBatch,
@@ -250,13 +252,64 @@ describe("extractQQInput & batch helpers", () => {
     });
 
     expect(parsed.imageUrls).toEqual(["https://cdn.example.com/a.png"]);
+    expect(parsed.videoUrls).toEqual(["https://cdn.example.com/v.mp4"]);
     expect(parsed.text).toContain("看看这个");
     expect(parsed.text).toContain("[语音转文字: 你好世界]");
-    expect(parsed.text).toContain("[视频]");
+    expect(parsed.text).not.toContain("[视频]");
     expect(parsed.text).toContain("[文件: doc.pdf]");
     expect(parsed.hasMedia).toBe(true);
     expect(parsed.isMediaOnly).toBe(false);
     expect(parsed.historySummary).toContain("[图片]");
+    expect(parsed.historySummary).toContain("[视频]");
+  });
+
+  test("extracts video-only messages, quoted videos, and caps merged videoUrls", () => {
+    const videoOnly = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        content: "",
+        attachments: [{ content_type: "video/mp4", url: "//cdn.example.com/only.mp4" }],
+      },
+    });
+    expect(videoOnly.videoUrls).toEqual(["https://cdn.example.com/only.mp4"]);
+    expect(videoOnly.isMediaOnly).toBe(true);
+    expect(resolveQQRawContent(videoOnly)).toBe(DEFAULT_QQ_VIDEO_ONLY_PROMPT);
+
+    const quotedVideo = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        content: "帮看下这个复现",
+        refMsgIdx: "ref_v",
+      },
+      quote: {
+        refKey: "ref_v",
+        source: "msg_elements",
+        rawContent: "",
+        attachments: [{ contentType: "video/quicktime", url: "https://cdn.example.com/q.mov" }],
+        text: "",
+      },
+    });
+    expect(quotedVideo.quoteBlock).toContain("> [视频]");
+    expect(quotedVideo.videoUrls).toEqual(["https://cdn.example.com/q.mov"]);
+
+    const merged = mergeQQBatch(
+      ["v1", "v2", "v1", "v3"].map((id, i) => ({
+        parsed: extractQQInput({
+          msg: {
+            rawEventType: "GROUP_AT_MESSAGE_CREATE",
+            content: "",
+            attachments: [{ content_type: "video/mp4", url: `https://cdn.example.com/${id}.mp4` }],
+          },
+        }),
+        meta: { i },
+      }))
+    );
+    expect(merged.videoUrls).toHaveLength(MAX_QQ_VIDEOS_PER_BATCH);
+    expect(merged.videoUrls).toEqual([
+      "https://cdn.example.com/v1.mp4",
+      "https://cdn.example.com/v2.mp4",
+    ]);
+    expect(merged.rawContent).toBe(DEFAULT_QQ_VIDEO_ONLY_PROMPT);
   });
 
   test("resolves quoted text and quoted images and detects reply to bot vs other", () => {

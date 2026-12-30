@@ -9,12 +9,22 @@ import {
   saveNormalizedImage,
   type ImageFormat,
 } from "../image-normalize";
+import {
+  isVideoExtension,
+  MAX_VIDEO_BYTES,
+  saveNormalizedVideo,
+  VIDEO_FETCH_TIMEOUT_MS,
+  VideoLimitError,
+  type NormalizedVideoResult,
+} from "../video-normalize";
 
 export const QQ_PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
 export const QQ_ALL_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop", "/id"]);
 export const DEFAULT_QQ_IMAGE_ONLY_PROMPT = "请查看这张图片并回复我。";
+export const DEFAULT_QQ_VIDEO_ONLY_PROMPT = "请查看这个视频并回复我。";
 export const DEFAULT_QQ_BARE_MENTION_PROMPT = "（仅 @ 了你，没有附带文字内容）";
 export const MAX_QQ_IMAGES_PER_BATCH = 6;
+export const MAX_QQ_VIDEOS_PER_BATCH = 2;
 export const MAX_QQ_IMAGE_BYTES = 15 * 1024 * 1024;
 export const QQ_IMAGE_FETCH_TIMEOUT_MS = 15_000;
 
@@ -41,6 +51,8 @@ export interface ExtractedQQInput {
   combinedText: string;
   /** Deduplicated image URLs from quoted message and current message (empty for commands). */
   imageUrls: string[];
+  /** Deduplicated video URLs from quoted message and current message (empty for commands). */
+  videoUrls: string[];
   /** Whether the current message carries any attachment. */
   hasMedia: boolean;
   /** True when the current message has no human text and no voice ASR text. */
@@ -101,9 +113,16 @@ function isAudioAttachment(att: QQAttachmentLike): boolean {
   return ct.startsWith("audio/") || ct === "voice";
 }
 
-function isVideoAttachment(att: QQAttachmentLike): boolean {
+export function isQQVideoAttachment(att: QQAttachmentLike): boolean {
   const ct = (att.content_type ?? att.contentType ?? "").toLowerCase();
-  return ct.startsWith("video/");
+  if (ct.startsWith("video/")) return true;
+  if (isVideoExtension(att.filename)) return true;
+  if (isVideoExtension(att.url)) return true;
+  return false;
+}
+
+function isVideoAttachment(att: QQAttachmentLike): boolean {
+  return isQQVideoAttachment(att);
 }
 
 function appendUniqueUrl(target: string[], rawUrl?: string): void {
@@ -115,19 +134,29 @@ function appendUniqueUrl(target: string[], rawUrl?: string): void {
 
 function summarizeAttachments(
   attachments: readonly QQAttachmentLike[] | undefined,
-  options: { collectImages: boolean; includeImagePlaceholder: boolean; imagePlaceholder?: string }
+  options: {
+    collectImages: boolean;
+    includeImagePlaceholder: boolean;
+    imagePlaceholder?: string;
+    collectVideos?: boolean;
+    includeVideoPlaceholder?: boolean;
+  }
 ): {
   placeholders: string[];
   imageUrls: string[];
+  videoUrls: string[];
   hasVoiceText: boolean;
 } {
   const placeholders: string[] = [];
   const imageUrls: string[] = [];
+  const videoUrls: string[] = [];
   let hasVoiceText = false;
   const imagePlaceholder = options.imagePlaceholder ?? "[图片]";
+  const collectVideos = options.collectVideos ?? false;
+  const includeVideoPlaceholder = options.includeVideoPlaceholder ?? true;
 
   if (!attachments || attachments.length === 0) {
-    return { placeholders, imageUrls, hasVoiceText };
+    return { placeholders, imageUrls, videoUrls, hasVoiceText };
   }
 
   for (const att of attachments) {
@@ -147,21 +176,27 @@ function summarizeAttachments(
         placeholders.push("[语音]");
       }
     } else if (isVideoAttachment(att)) {
-      placeholders.push("[视频]");
+      const normalizedVideoUrl = normalizeQQAttachmentUrl(att.url);
+      if (collectVideos && normalizedVideoUrl) {
+        appendUniqueUrl(videoUrls, normalizedVideoUrl);
+      }
+      if (includeVideoPlaceholder || !normalizedVideoUrl) {
+        placeholders.push("[视频]");
+      }
     } else {
       placeholders.push(att.filename ? `[文件: ${att.filename}]` : "[文件]");
     }
   }
 
-  return { placeholders, imageUrls, hasVoiceText };
+  return { placeholders, imageUrls, videoUrls, hasVoiceText };
 }
 
 function buildQuoteInfo(
   quote: ResolvedQuote | undefined,
   refEntry: RefEntry | undefined
-): { quoteBlock?: string; quoteImageUrls: string[]; replyLabel?: string } {
+): { quoteBlock?: string; quoteImageUrls: string[]; quoteVideoUrls: string[]; replyLabel?: string } {
   if (!quote && !refEntry) {
-    return { quoteImageUrls: [] };
+    return { quoteImageUrls: [], quoteVideoUrls: [] };
   }
 
   const effectiveEntry = quote?.entry ?? refEntry;
@@ -173,6 +208,7 @@ function buildQuoteInfo(
   const replyLabel = senderLabel ? `[回复 ${senderLabel}]` : "[回复消息]";
 
   const quoteImageUrls: string[] = [];
+  const quoteVideoUrls: string[] = [];
   const bodyLines: string[] = [];
 
   const rawText = (quote?.rawContent ?? quote?.entry?.content ?? refEntry?.content ?? "").trim();
@@ -184,9 +220,14 @@ function buildQuoteInfo(
     const attSummary = summarizeAttachments(quote.attachments, {
       collectImages: true,
       includeImagePlaceholder: true,
+      collectVideos: true,
+      includeVideoPlaceholder: true,
     });
     for (const url of attSummary.imageUrls) {
       appendUniqueUrl(quoteImageUrls, url);
+    }
+    for (const url of attSummary.videoUrls) {
+      appendUniqueUrl(quoteVideoUrls, url);
     }
     if (bodyLines.length === 0 || attSummary.placeholders.some((p) => p !== "[图片]")) {
       bodyLines.push(...attSummary.placeholders);
@@ -202,16 +243,19 @@ function buildQuoteInfo(
     }
   }
 
-  if (bodyLines.length === 0 && quoteImageUrls.length === 0) {
-    return { quoteImageUrls: [] };
+  if (bodyLines.length === 0 && quoteImageUrls.length === 0 && quoteVideoUrls.length === 0) {
+    return { quoteImageUrls: [], quoteVideoUrls: [] };
   }
 
-  const quotedBody = (bodyLines.length > 0 ? bodyLines : ["[图片]"])
+  const quotedBody = (
+    bodyLines.length > 0 ? bodyLines : quoteVideoUrls.length > 0 ? ["[视频]"] : ["[图片]"]
+  )
     .map((line) => `> ${line}`)
     .join("\n");
   return {
     quoteBlock: `[${label}]\n${quotedBody}`,
     quoteImageUrls,
+    quoteVideoUrls,
     replyLabel,
   };
 }
@@ -319,6 +363,8 @@ export function extractQQInput(params: {
   const currentAtts = summarizeAttachments(msg.attachments, {
     collectImages: !isCommand,
     includeImagePlaceholder: false,
+    collectVideos: !isCommand,
+    includeVideoPlaceholder: false,
   });
   const strippedFaceText = normalizedText
     .replace(EMPTY_FACE_PLACEHOLDER_RE, "")
@@ -332,6 +378,8 @@ export function extractQQInput(params: {
     collectImages: false,
     includeImagePlaceholder: true,
     imagePlaceholder: isStickerAttachment ? "[表情包]" : "[图片]",
+    collectVideos: false,
+    includeVideoPlaceholder: true,
   });
 
   const hasQuoteRef = Boolean(msg.refMsgIdx || quote?.refKey);
@@ -366,6 +414,7 @@ export function extractQQInput(params: {
       text: rawText,
       combinedText: rawText,
       imageUrls: [],
+      videoUrls: [],
       hasMedia: false,
       isMediaOnly: false,
       isReplyToBot,
@@ -384,6 +433,14 @@ export function extractQQInput(params: {
     appendUniqueUrl(imageUrls, url);
   }
 
+  const videoUrls: string[] = [];
+  for (const url of quoteInfo.quoteVideoUrls) {
+    appendUniqueUrl(videoUrls, url);
+  }
+  for (const url of currentAtts.videoUrls) {
+    appendUniqueUrl(videoUrls, url);
+  }
+
   const combinedText = quoteInfo.quoteBlock
     ? text
       ? `${quoteInfo.quoteBlock}\n\n${text}`
@@ -395,6 +452,7 @@ export function extractQQInput(params: {
     quoteBlock: quoteInfo.quoteBlock,
     combinedText,
     imageUrls,
+    videoUrls,
     hasMedia,
     isMediaOnly,
     isReplyToBot,
@@ -408,21 +466,23 @@ export function extractQQInput(params: {
 export function resolveQQRawContent(parsed: {
   combinedText: string;
   imageUrls: readonly string[];
+  videoUrls?: readonly string[];
 }): string {
   if (parsed.combinedText.trim()) return parsed.combinedText.trim();
-  return parsed.imageUrls.length > 0
-    ? DEFAULT_QQ_IMAGE_ONLY_PROMPT
-    : DEFAULT_QQ_BARE_MENTION_PROMPT;
+  if (parsed.imageUrls.length > 0) return DEFAULT_QQ_IMAGE_ONLY_PROMPT;
+  if (parsed.videoUrls && parsed.videoUrls.length > 0) return DEFAULT_QQ_VIDEO_ONLY_PROMPT;
+  return DEFAULT_QQ_BARE_MENTION_PROMPT;
 }
 
 export function mergeQQBatch<TMeta>(
   items: readonly QQBatchItem<TMeta>[]
-): { rawContent: string; imageUrls: string[]; latest: TMeta } {
+): { rawContent: string; imageUrls: string[]; videoUrls: string[]; latest: TMeta } {
   if (items.length === 0) {
     throw new Error("Cannot merge an empty QQ batch");
   }
   const texts: string[] = [];
   const imageUrls: string[] = [];
+  const videoUrls: string[] = [];
   for (const item of items) {
     const trimmed = item.parsed.combinedText.trim();
     if (trimmed) {
@@ -436,11 +496,17 @@ export function mergeQQBatch<TMeta>(
         }
       }
     }
+    for (const url of item.parsed.videoUrls) {
+      if (!videoUrls.includes(url) && videoUrls.length < MAX_QQ_VIDEOS_PER_BATCH) {
+        videoUrls.push(url);
+      }
+    }
   }
   const combinedText = texts.join("\n");
   return {
-    rawContent: resolveQQRawContent({ combinedText, imageUrls }),
+    rawContent: resolveQQRawContent({ combinedText, imageUrls, videoUrls }),
     imageUrls: imageUrls.slice(0, MAX_QQ_IMAGES_PER_BATCH),
+    videoUrls: videoUrls.slice(0, MAX_QQ_VIDEOS_PER_BATCH),
     latest: items[items.length - 1]!.meta,
   };
 }
@@ -482,5 +548,33 @@ export async function downloadQQImage(rawUrl: string): Promise<string> {
   return saveNormalizedQQImage(bytes, {
     contentType: res.headers.get("content-type"),
     url,
+  });
+}
+
+export async function downloadQQVideo(rawUrl: string): Promise<NormalizedVideoResult> {
+  const url = normalizeQQAttachmentUrl(rawUrl);
+  if (!url) {
+    throw new Error(`Invalid QQ video URL: ${rawUrl}`);
+  }
+  const res = await fetch(url, {
+    signal: AbortSignal.timeout(VIDEO_FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`QQ video download failed (${res.status}): ${url}`);
+  }
+  const contentLength = Number(res.headers.get("content-length") ?? "0");
+  if (Number.isFinite(contentLength) && contentLength > MAX_VIDEO_BYTES) {
+    const mb = (contentLength / (1024 * 1024)).toFixed(1);
+    const limitMb = Math.round(MAX_VIDEO_BYTES / (1024 * 1024));
+    throw new VideoLimitError(
+      "size",
+      `视频体积过大（${mb}MB），当前仅支持 ${limitMb}MB 以内的短视频。`
+    );
+  }
+  const bytes = new Uint8Array(await res.arrayBuffer());
+  return saveNormalizedVideo(bytes, {
+    contentType: res.headers.get("content-type"),
+    url,
+    sourceLabel: "QQ",
   });
 }

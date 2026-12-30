@@ -2,6 +2,13 @@ import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { extractTitle, hasMarkdown, normalizeDingTalkMarkdown } from "./dingtalk-format";
 import { MEDIA_DIR, saveNormalizedImage } from "./image-normalize";
+import {
+  MAX_VIDEO_BYTES,
+  saveNormalizedVideo,
+  VIDEO_FETCH_TIMEOUT_MS,
+  VideoLimitError,
+  type NormalizedVideoResult,
+} from "./video-normalize";
 
 export { MEDIA_DIR } from "./image-normalize";
 
@@ -138,7 +145,7 @@ export function createDingTalkOpenApiClient(
     }
   }
 
-  async function downloadImage(downloadCode: string, robotCode: string): Promise<string> {
+  async function fetchDownloadUrl(downloadCode: string, robotCode: string): Promise<string> {
     const accessToken = await getAccessToken();
     const metaRes = await fetchFn("https://api.dingtalk.com/v1.0/robot/messageFiles/download", {
       method: "POST",
@@ -155,15 +162,48 @@ export function createDingTalkOpenApiClient(
     if (!meta.downloadUrl) {
       throw new Error("DingTalk file download response missing downloadUrl");
     }
+    return meta.downloadUrl;
+  }
 
-    const fileRes = await fetchFn(meta.downloadUrl);
+  async function downloadImage(downloadCode: string, robotCode: string): Promise<string> {
+    const downloadUrl = await fetchDownloadUrl(downloadCode, robotCode);
+    const fileRes = await fetchFn(downloadUrl);
     if (!fileRes.ok) {
       throw new Error(`DingTalk image fetch failed (${fileRes.status})`);
     }
     const bytes = new Uint8Array(await fileRes.arrayBuffer());
     return saveNormalizedImage(bytes, {
       contentType: fileRes.headers.get("content-type"),
-      url: meta.downloadUrl,
+      url: downloadUrl,
+      dir: options.mediaDir,
+      sourceLabel: "DingTalk",
+    });
+  }
+
+  async function downloadVideo(
+    downloadCode: string,
+    robotCode: string
+  ): Promise<NormalizedVideoResult> {
+    const downloadUrl = await fetchDownloadUrl(downloadCode, robotCode);
+    const fileRes = await fetchFn(downloadUrl, {
+      signal: AbortSignal.timeout(VIDEO_FETCH_TIMEOUT_MS),
+    });
+    if (!fileRes.ok) {
+      throw new Error(`DingTalk video fetch failed (${fileRes.status})`);
+    }
+    const contentLength = Number(fileRes.headers.get("content-length") ?? "0");
+    if (Number.isFinite(contentLength) && contentLength > MAX_VIDEO_BYTES) {
+      const mb = (contentLength / (1024 * 1024)).toFixed(1);
+      const limitMb = Math.round(MAX_VIDEO_BYTES / (1024 * 1024));
+      throw new VideoLimitError(
+        "size",
+        `视频体积过大（${mb}MB），当前仅支持 ${limitMb}MB 以内的短视频。`
+      );
+    }
+    const bytes = new Uint8Array(await fileRes.arrayBuffer());
+    return saveNormalizedVideo(bytes, {
+      contentType: fileRes.headers.get("content-type"),
+      url: downloadUrl,
       dir: options.mediaDir,
       sourceLabel: "DingTalk",
     });
@@ -244,5 +284,5 @@ export function createDingTalkOpenApiClient(
     });
   }
 
-  return { downloadImage, sendImage, sendMessage };
+  return { downloadImage, downloadVideo, sendImage, sendMessage };
 }

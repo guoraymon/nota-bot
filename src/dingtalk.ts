@@ -21,6 +21,7 @@ import {
 import { MessageBatcher } from "./message-batcher";
 import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
+import { VideoLimitError } from "./video-normalize";
 
 export {
   extractDingTalkInput,
@@ -196,7 +197,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     clientSecret: options.clientSecret,
   });
 
-  const { downloadImage, sendImage, sendMessage } = createDingTalkOpenApiClient(
+  const { downloadImage, downloadVideo, sendImage, sendMessage } = createDingTalkOpenApiClient(
     options.clientId,
     options.clientSecret
   );
@@ -332,10 +333,11 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
   const dispatchBatch = async (
     rawContent: string,
     downloadCodes: string[],
+    videoDownloadCodes: string[],
     meta: PendingDingTalkMeta,
     batchCount = 1
   ) => {
-    const prompt = formatDingTalkPrompt(rawContent, {
+    const basePrompt = formatDingTalkPrompt(rawContent, {
       isGroup: meta.isGroup,
       senderName: meta.senderName,
       groupName: meta.groupName,
@@ -343,15 +345,29 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     console.log(
       `${meta.logScope} ${meta.senderName}: ${rawContent}${
         downloadCodes.length > 0 ? ` [${downloadCodes.length} image(s)]` : ""
-      }${batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""}`
+      }${videoDownloadCodes.length > 0 ? ` [${videoDownloadCodes.length} video(s)]` : ""}${
+        batchCount > 1 ? ` [merged ${batchCount} msg(s)]` : ""
+      }`
     );
 
     const sendReply = createSendReply(meta);
     const downloadedImages: string[] = [];
+    const subtitleBlocks: string[] = [];
     try {
       for (const code of downloadCodes) {
         downloadedImages.push(await downloadImage(code, meta.robotCode));
       }
+      for (const code of videoDownloadCodes) {
+        const video = await downloadVideo(code, meta.robotCode);
+        downloadedImages.push(...video.imagePaths);
+        if (video.subtitleText) {
+          subtitleBlocks.push(video.subtitleText);
+        }
+      }
+      const prompt =
+        subtitleBlocks.length > 0
+          ? `[视频内嵌字幕]\n${subtitleBlocks.join("\n---\n")}\n\n${basePrompt}`
+          : basePrompt;
       const reply = await options.agent.ask(meta.sessionId, prompt, {
         systemPromptFile: options.systemPromptFile,
         onProgress: sendReply,
@@ -373,8 +389,10 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       await sendReply(reply);
     } catch (err) {
       console.error(`${meta.logScope} agent bridge error for ${meta.userId}:`, err);
+      const fallbackText =
+        err instanceof VideoLimitError ? err.message : "抱歉，处理消息时出错了，请稍后再试。";
       try {
-        await replyViaWebhook(meta.webhook, "抱歉，处理消息时出错了，请稍后再试。", meta.atUserId, meta.logMeta);
+        await replyViaWebhook(meta.webhook, fallbackText, meta.atUserId, meta.logMeta);
       } catch (replyErr) {
         console.error(`${meta.logScope} failed to send error reply:`, replyErr);
       }
@@ -393,7 +411,13 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     debounceMs: options.debounceMs ?? 1500,
     onFlush: async (_key, items) => {
       const merged = mergeDingTalkBatch(items);
-      await dispatchBatch(merged.rawContent, merged.downloadCodes, merged.latest, items.length);
+      await dispatchBatch(
+        merged.rawContent,
+        merged.downloadCodes,
+        merged.videoDownloadCodes,
+        merged.latest,
+        items.length
+      );
     },
     onError: (key, err) => {
       console.error(`[DingTalk] batch flush error for ${key}:`, err);
@@ -551,7 +575,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     const batchKey = `${sessionId}::${userId}`;
     if (isCommand) {
       batcher.cancel(batchKey);
-      await dispatchBatch(rawContent, [], meta, 1);
+      await dispatchBatch(rawContent, [], [], meta, 1);
       return;
     }
 

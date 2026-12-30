@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createDingTalkOpenApiClient, isDingTalkRateLimitResponse } from "./dingtalk-api";
 import { detectImageFormat, parseStoryboardInfo } from "./image-normalize";
+import { MAX_VIDEO_BYTES, VideoLimitError } from "./video-normalize";
 
 const SILENT_LOGGER = { warn: () => {} };
 
@@ -178,6 +179,77 @@ describe("createDingTalkOpenApiClient downloadImage", () => {
       expect(savedPath.endsWith(".png")).toBe(true);
       expect(parseStoryboardInfo(savedPath)).toEqual({ cols: 3, rows: 2, frames: 6 });
       expect(detectImageFormat(new Uint8Array(readFileSync(savedPath)))).toBe("png");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("downloadVideo normalizes short MP4 into a video storyboard PNG and enforces size header limit", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-dt-vid-"));
+    try {
+      const oversizedClient = createDingTalkOpenApiClient("id", "secret", {
+        mediaDir: dir,
+        logger: SILENT_LOGGER,
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.includes("/oauth2/accessToken")) return tokenResponse();
+          if (url.includes("/robot/messageFiles/download")) {
+            return new Response(JSON.stringify({ downloadUrl: "https://cdn.example.com/big.mp4" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(new Uint8Array(0), {
+            status: 200,
+            headers: {
+              "Content-Type": "video/mp4",
+              "Content-Length": String(MAX_VIDEO_BYTES + 1024),
+            },
+          });
+        },
+      });
+
+      await expect(oversizedClient.downloadVideo("big_code", "rb_1")).rejects.toBeInstanceOf(
+        VideoLimitError
+      );
+
+      if (!Bun.which("ffmpeg") || !Bun.which("ffprobe")) return;
+      const mp4Path = join(dir, "sample.mp4");
+      Bun.spawnSync([
+        "ffmpeg", "-y", "-v", "error",
+        "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x180:rate=10",
+        "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+        mp4Path,
+      ]);
+      const mp4Bytes = readFileSync(mp4Path);
+
+      const client = createDingTalkOpenApiClient("id", "secret", {
+        mediaDir: dir,
+        logger: SILENT_LOGGER,
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.includes("/oauth2/accessToken")) return tokenResponse();
+          if (url.includes("/robot/messageFiles/download")) {
+            return new Response(JSON.stringify({ downloadUrl: "https://cdn.example.com/a.mp4" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(mp4Bytes, {
+            status: 200,
+            headers: { "Content-Type": "video/mp4" },
+          });
+        },
+      });
+
+      const result = await client.downloadVideo("vid_code", "rb_1");
+      expect(result.imagePaths).toHaveLength(1);
+      expect(parseStoryboardInfo(result.imagePaths[0]!)).toMatchObject({
+        kind: "video",
+        startSec: 0,
+        endSec: 4,
+      });
+      expect(detectImageFormat(new Uint8Array(readFileSync(result.imagePaths[0]!)))).toBe("png");
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

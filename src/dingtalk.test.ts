@@ -340,6 +340,60 @@ describe("resolveDingTalkRawContent", () => {
       "（仅 @ 了你，没有附带文字内容）"
     );
   });
+
+  test("extracts video messages, video files, quoted videos, and caps merged batches", () => {
+    expect(
+      extractDingTalkInput({
+        msgtype: "video",
+        content: { downloadCode: "vid_1", videoType: "mp4", duration: 12 },
+      })
+    ).toEqual({
+      text: "",
+      downloadCodes: [],
+      videoDownloadCodes: ["vid_1"],
+    });
+
+    expect(
+      extractDingTalkInput({
+        msgtype: "file",
+        content: { downloadCode: "file_vid", fileName: "repro.MP4" },
+      })
+    ).toEqual({
+      text: "",
+      downloadCodes: [],
+      videoDownloadCodes: ["file_vid"],
+    });
+
+    expect(
+      extractDingTalkInput({
+        msgtype: "file",
+        content: { downloadCode: "file_pdf", fileName: "report.pdf" },
+      })
+    ).toBeUndefined();
+
+    expect(
+      extractDingTalkInput({
+        msgtype: "text",
+        text: {
+          content: "看下这个bug录屏",
+          isReplyMsg: true,
+          repliedMsg: {
+            msgType: "video",
+            senderNick: "王五",
+            content: { downloadCode: "q_vid_1" },
+          },
+        },
+      })
+    ).toEqual({
+      text: "[引用 王五 的消息]\n> [视频]\n\n看下这个bug录屏",
+      downloadCodes: [],
+      videoDownloadCodes: ["q_vid_1"],
+    });
+
+    expect(
+      resolveDingTalkRawContent({ text: "", downloadCodes: [], videoDownloadCodes: ["vid_1"] })
+    ).toBe("请查看这个视频并回复我。");
+  });
 });
 
 describe("splitWebhookMessages", () => {
