@@ -10,11 +10,14 @@ import {
   parseStoryboardInfo,
 } from "./image-normalize";
 import {
+  buildVideoSegmentsFromTimestamps,
+  deduplicateAndCapCandidates,
   detectVideoFormat,
   isVideoExtension,
   parseSrtToCompactText,
   planVideoStoryboards,
   saveNormalizedVideo,
+  selectCandidateTimestamps,
   VideoLimitError,
 } from "./video-normalize";
 
@@ -147,6 +150,44 @@ describe("video normalize helpers", () => {
       saveNormalizedVideo(new Uint8Array(1024), { dir, maxBytes: 512 })
     ).rejects.toBeInstanceOf(VideoLimitError);
   });
+
+  test("smart keyframe helpers prioritize scenes, merge close gaps, deduplicate frozen frames, and split evenly", () => {
+    const candidates = selectCandidateTimestamps(20, [5.0, 5.3, 12.0], 8);
+    expect(candidates[0]!.time).toBe(0);
+    expect(candidates.some((c) => c.isScene && c.time === 5.0)).toBe(true);
+    expect(candidates.some((c) => c.isScene && c.time === 12.0)).toBe(true);
+    for (let i = 1; i < candidates.length; i++) {
+      expect(candidates[i]!.time - candidates[i - 1]!.time).toBeGreaterThanOrEqual(0.8);
+    }
+
+    // Frozen sequence: 4 identical thumbs collapse to start + end (2 frames)
+    const frozenThumbs = new Uint8Array(4 * 1024).fill(100);
+    const frozenInput = [
+      { time: 0, isScene: false },
+      { time: 3, isScene: false },
+      { time: 6, isScene: false },
+      { time: 9, isScene: false },
+    ];
+    expect(deduplicateAndCapCandidates(frozenInput, frozenThumbs, 8)).toEqual([
+      { time: 0, isScene: false },
+      { time: 9, isScene: false },
+    ]);
+
+    // Balanced multi-sheet splitting: 10 frames across 1280x720 -> 5 + 5
+    const balanced = buildVideoSegmentsFromTimestamps(
+      [0, 4, 8, 12, 16, 20, 24, 28, 32, 36],
+      40,
+      1280,
+      720
+    );
+    expect(balanced).toHaveLength(2);
+    expect(balanced[0]!.timestamps).toHaveLength(5);
+    expect(balanced[1]!.timestamps).toHaveLength(5);
+    expect(balanced[0]!.startSec).toBe(0);
+    expect(balanced[0]!.endSec).toBe(20);
+    expect(balanced[1]!.startSec).toBe(20);
+    expect(balanced[1]!.endSec).toBe(40);
+  });
 });
 
 describe("saveNormalizedVideo end-to-end", () => {
@@ -191,11 +232,11 @@ describe("saveNormalizedVideo end-to-end", () => {
     expect(durationErr).toBeInstanceOf(VideoLimitError);
     expect((durationErr as VideoLimitError).reason).toBe("duration");
 
-    // 3. 45s MP4 -> 2 storyboard PNGs
+    // 3. 45s dynamic MP4 -> 2 storyboard PNGs
     const mp445 = join(dir, "mid.mp4");
     Bun.spawnSync([
       "ffmpeg", "-y", "-v", "error",
-      "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=45:r=5",
+      "-f", "lavfi", "-i", "testsrc2=duration=45:size=320x180:rate=5",
       "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
       mp445,
     ]);
@@ -204,15 +245,59 @@ describe("saveNormalizedVideo end-to-end", () => {
       contentType: "video/mp4",
     });
     expect(res45.imagePaths).toHaveLength(2);
-    expect(parseStoryboardInfo(res45.imagePaths[0]!)).toMatchObject({
+    const sb0 = parseStoryboardInfo(res45.imagePaths[0]!)!;
+    const sb1 = parseStoryboardInfo(res45.imagePaths[1]!)!;
+    expect(sb0.kind).toBe("video");
+    expect(sb1.kind).toBe("video");
+    expect(sb0.startSec).toBe(0);
+    expect(sb1.startSec).toBe(sb0.endSec);
+    expect(sb1.endSec).toBe(45);
+
+    // 3b. 12s mostly-static video with 1s red flash -> catches flash & deduplicates to 3 frames
+    const mp4Flash = join(dir, "flash.mp4");
+    Bun.spawnSync([
+      "ffmpeg", "-y", "-v", "error",
+      "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=5:r=15",
+      "-f", "lavfi", "-i", "color=c=red:s=320x180:d=1:r=15",
+      "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=6:r=15",
+      "-filter_complex", "[0:v][1:v][2:v]concat=n=3:v=1:a=0,format=yuv420p[v]",
+      "-map", "[v]", "-c:v", "libx264", "-preset", "ultrafast", mp4Flash,
+    ]);
+    const flashBytes = new Uint8Array(readFileSync(mp4Flash));
+    const resFlashA = await saveNormalizedVideo(flashBytes, { dir, contentType: "video/mp4" });
+    const resFlashB = await saveNormalizedVideo(flashBytes, { dir, contentType: "video/mp4" });
+    expect(resFlashA.imagePaths).toHaveLength(1);
+    expect(parseStoryboardInfo(resFlashA.imagePaths[0]!)).toEqual({
       kind: "video",
+      cols: 1,
+      rows: 3,
+      frames: 3,
       startSec: 0,
-      endSec: 23,
+      endSec: 12,
     });
-    expect(parseStoryboardInfo(res45.imagePaths[1]!)).toMatchObject({
+    expect(
+      createHash("sha256").update(readFileSync(resFlashA.imagePaths[0]!)).digest("hex")
+    ).toBe(
+      createHash("sha256").update(readFileSync(resFlashB.imagePaths[0]!)).digest("hex")
+    );
+
+    // 3c. 10s completely frozen video -> collapses to 2 frames (start + end)
+    const mp4Frozen = join(dir, "frozen.mp4");
+    Bun.spawnSync([
+      "ffmpeg", "-y", "-v", "error",
+      "-f", "lavfi", "-i", "color=c=blue:s=320x180:d=10:r=5",
+      "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", mp4Frozen,
+    ]);
+    const resFrozen = await saveNormalizedVideo(new Uint8Array(readFileSync(mp4Frozen)), {
+      dir,
+      contentType: "video/mp4",
+    });
+    expect(resFrozen.imagePaths).toHaveLength(1);
+    expect(parseStoryboardInfo(resFrozen.imagePaths[0]!)).toMatchObject({
       kind: "video",
-      startSec: 23,
-      endSec: 45,
+      frames: 2,
+      startSec: 0,
+      endSec: 10,
     });
 
     // 4. Rotated portrait MP4 -> portrait 4x2 layout

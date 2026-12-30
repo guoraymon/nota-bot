@@ -18,6 +18,14 @@ export const MAX_VIDEO_DURATION_SEC = 180;
 export const VIDEO_FETCH_TIMEOUT_MS = 30_000;
 const VIDEO_PROCESS_TIMEOUT_MS = 30_000;
 const VIDEO_SUBTITLE_MAX_CHARS = 4_000;
+const SMART_DETECT_MIN_DURATION_SEC = 6;
+const SCENE_DETECT_FPS = 4;
+const SCENE_THRESHOLD = 0.18;
+const MIN_CANDIDATE_GAP_SEC = 0.8;
+const THUMB_SIZE = 32;
+const THUMB_BYTES = THUMB_SIZE * THUMB_SIZE;
+const DEDUP_PIXEL_DIFF_THRESHOLD = 5.0;
+const MAX_THUMB_CANDIDATES = 32;
 const VIDEO_EXTS = new Set([".mp4", ".mov", ".webm", ".mkv", ".avi", ".flv", ".m4v"]);
 const TEXT_SUBTITLE_CODECS = new Set([
   "subrip",
@@ -65,6 +73,11 @@ export interface ProbedVideoMetadata {
   readonly height: number;
   readonly hasVideo: boolean;
   readonly hasTextSubtitle: boolean;
+}
+
+export interface CandidateTimestamp {
+  readonly time: number;
+  readonly isScene: boolean;
 }
 
 export class VideoLimitError extends Error {
@@ -317,6 +330,204 @@ export function planVideoStoryboards(
   return segments;
 }
 
+function spreadItems<T>(items: readonly T[], count: number): T[] {
+  if (count <= 0 || items.length === 0) return [];
+  if (items.length <= count) return [...items];
+  if (count === 1) return [items[0]!];
+  const out: T[] = [];
+  for (let i = 0; i < count; i++) {
+    const idx = Math.round((i * (items.length - 1)) / (count - 1));
+    out.push(items[idx]!);
+  }
+  return out;
+}
+
+function capCandidates(
+  items: readonly CandidateTimestamp[],
+  maxCount: number,
+  preserveEndpoints = false
+): CandidateTimestamp[] {
+  if (items.length <= maxCount) return [...items];
+  if (maxCount <= 0) return [];
+  if (maxCount === 1) return [items[0]!];
+
+  const first = preserveEndpoints ? items[0]! : undefined;
+  const last = preserveEndpoints && items.length > 1 ? items[items.length - 1]! : undefined;
+  const pool = preserveEndpoints ? items.slice(1, -1) : items;
+  const budget = preserveEndpoints ? Math.max(0, maxCount - (last ? 2 : 1)) : maxCount;
+
+  const scenes = pool.filter((c) => c.isScene);
+  const nonScenes = pool.filter((c) => !c.isScene);
+
+  let chosen: CandidateTimestamp[];
+  if (scenes.length >= budget) {
+    chosen = spreadItems(scenes, budget);
+  } else {
+    chosen = [...scenes, ...spreadItems(nonScenes, budget - scenes.length)];
+  }
+
+  const combined = [...(first ? [first] : []), ...chosen, ...(last ? [last] : [])];
+  combined.sort((a, b) => a.time - b.time);
+  return combined;
+}
+
+export function selectCandidateTimestamps(
+  durationSec: number,
+  scenes: readonly number[],
+  maxFinalFrames: number
+): CandidateTimestamp[] {
+  const safeEnd = Math.max(0, durationSec - Math.min(0.35, durationSec * 0.1));
+  const baseCount = Math.max(2, maxFinalFrames);
+  const points: CandidateTimestamp[] = [];
+
+  for (let i = 0; i < baseCount; i++) {
+    const t = baseCount === 1 ? 0 : (i * safeEnd) / (baseCount - 1);
+    points.push({ time: Number(t.toFixed(3)), isScene: false });
+  }
+  for (const s of scenes) {
+    if (Number.isFinite(s) && s > 0 && s < safeEnd) {
+      points.push({ time: Number(s.toFixed(3)), isScene: true });
+    }
+  }
+  points.sort((a, b) => a.time - b.time || Number(b.isScene) - Number(a.isScene));
+
+  const merged: CandidateTimestamp[] = [];
+  for (const pt of points) {
+    const prev = merged[merged.length - 1];
+    if (prev && pt.time - prev.time < MIN_CANDIDATE_GAP_SEC) {
+      const prevIsStart = prev.time === 0;
+      const ptIsEnd = pt.time === Number(safeEnd.toFixed(3));
+      if (ptIsEnd) {
+        merged[merged.length - 1] = { time: pt.time, isScene: prev.isScene || pt.isScene };
+      } else if (prevIsStart) {
+        merged[merged.length - 1] = { time: prev.time, isScene: prev.isScene || pt.isScene };
+      } else if (pt.isScene && !prev.isScene) {
+        merged[merged.length - 1] = { time: pt.time, isScene: true };
+      } else {
+        merged[merged.length - 1] = { time: prev.time, isScene: prev.isScene || pt.isScene };
+      }
+      continue;
+    }
+    merged.push(pt);
+  }
+
+  const maxPool = Math.min(MAX_THUMB_CANDIDATES, Math.max(maxFinalFrames * 2, maxFinalFrames));
+  return capCandidates(merged, maxPool, true);
+}
+
+export function meanGrayPixelDiff(buf: Uint8Array, indexA: number, indexB: number): number {
+  const offsetA = indexA * THUMB_BYTES;
+  const offsetB = indexB * THUMB_BYTES;
+  if (offsetA < 0 || offsetB < 0 || offsetA + THUMB_BYTES > buf.byteLength || offsetB + THUMB_BYTES > buf.byteLength) {
+    return Number.POSITIVE_INFINITY;
+  }
+  let total = 0;
+  for (let i = 0; i < THUMB_BYTES; i++) {
+    total += Math.abs(buf[offsetA + i]! - buf[offsetB + i]!);
+  }
+  return total / THUMB_BYTES;
+}
+
+export function deduplicateAndCapCandidates(
+  candidates: readonly CandidateTimestamp[],
+  thumbs: Uint8Array,
+  maxFinalFrames: number,
+  threshold = DEDUP_PIXEL_DIFF_THRESHOLD
+): CandidateTimestamp[] {
+  if (candidates.length <= 1) {
+    return [...candidates];
+  }
+  if (thumbs.byteLength < candidates.length * THUMB_BYTES) {
+    return capCandidates(candidates, maxFinalFrames, true);
+  }
+
+  const kept: CandidateTimestamp[] = [candidates[0]!];
+  let lastKeptIdx = 0;
+  for (let i = 1; i < candidates.length; i++) {
+    if (meanGrayPixelDiff(thumbs, lastKeptIdx, i) >= threshold) {
+      kept.push(candidates[i]!);
+      lastKeptIdx = i;
+    }
+  }
+
+  if (kept.length === 1 && candidates.length >= 2) {
+    kept.push(candidates[candidates.length - 1]!);
+  }
+
+  return capCandidates(kept, maxFinalFrames, true);
+}
+
+export function buildVideoSegmentsFromTimestamps(
+  timestamps: readonly number[],
+  durationSec: number,
+  width: number,
+  height: number
+): VideoStoryboardSegment[] {
+  if (timestamps.length === 0 || width <= 0 || height <= 0) {
+    return [];
+  }
+
+  const ratio = width / height;
+  const maxPerSheet = ratio < 0.8 || ratio > 1.25 ? 8 : 9;
+  const sheetCount = Math.max(1, Math.min(3, Math.ceil(timestamps.length / maxPerSheet)));
+
+  const chunks: number[][] = [];
+  const baseSize = Math.floor(timestamps.length / sheetCount);
+  let remainder = timestamps.length % sheetCount;
+  let cursor = 0;
+  for (let i = 0; i < sheetCount; i++) {
+    const size = baseSize + (remainder > 0 ? 1 : 0);
+    if (remainder > 0) remainder--;
+    chunks.push(timestamps.slice(cursor, cursor + size));
+    cursor += size;
+  }
+
+  const segments: VideoStoryboardSegment[] = [];
+  for (let i = 0; i < chunks.length; i++) {
+    const chunk = chunks[i]!;
+    let cols = 1;
+    let rows = 1;
+    let tileWidth: number;
+    let tileHeight: number;
+
+    if (chunk.length >= 2) {
+      const layout = planStoryboardLayout(chunk.length, width, height);
+      if (layout) {
+        cols = layout.cols;
+        rows = layout.rows;
+        tileWidth = layout.tileWidth;
+        tileHeight = layout.tileHeight;
+      } else {
+        const scale = Math.min(1, STORYBOARD_MAX_COMPOSITE_SIDE / width, STORYBOARD_MAX_COMPOSITE_SIDE / height);
+        tileWidth = Math.max(1, Math.floor(width * scale));
+        tileHeight = Math.max(1, Math.floor(height * scale));
+      }
+    } else {
+      const scale = Math.min(1, STORYBOARD_MAX_COMPOSITE_SIDE / width, STORYBOARD_MAX_COMPOSITE_SIDE / height);
+      tileWidth = Math.max(1, Math.floor(width * scale));
+      tileHeight = Math.max(1, Math.floor(height * scale));
+    }
+
+    const startSec = i === 0 ? 0 : chunk[0]!;
+    const endSec =
+      i < chunks.length - 1
+        ? chunks[i + 1]![0]!
+        : Math.max(durationSec, chunk[chunk.length - 1]!);
+
+    segments.push({
+      startSec,
+      endSec,
+      timestamps: chunk,
+      cols,
+      rows,
+      tileWidth,
+      tileHeight,
+    });
+  }
+
+  return segments;
+}
+
 function readRotationDegrees(stream: {
   tags?: { rotate?: unknown };
   side_data_list?: Array<{ rotation?: unknown }>;
@@ -414,10 +625,95 @@ async function probeVideoMetadata(
   }
 }
 
+async function detectSceneChanges(
+  ffmpegBin: string,
+  filePath: string
+): Promise<number[]> {
+  const { stderr, exitCode, timedOut } = await runProcess(
+    [
+      ffmpegBin,
+      "-nostdin",
+      "-hide_banner",
+      "-nostats",
+      "-i",
+      filePath,
+      "-an",
+      "-sn",
+      "-vf",
+      `fps=${SCENE_DETECT_FPS},scale=320:-2,select='gt(scene,${SCENE_THRESHOLD})',showinfo`,
+      "-f",
+      "null",
+      "-",
+    ],
+    VIDEO_PROCESS_TIMEOUT_MS,
+    { captureStderr: true }
+  );
+  if (timedOut) {
+    throw new Error("ffmpeg timed out detecting video scene changes");
+  }
+  if (exitCode !== 0) {
+    throw new Error(`ffmpeg scene detection failed (${exitCode}): ${stderr.trim() || "unknown error"}`);
+  }
+  const scenes: number[] = [];
+  for (const match of stderr.matchAll(/pts_time:([\d.]+)/g)) {
+    const t = Number(match[1]);
+    if (Number.isFinite(t) && t > 0) {
+      scenes.push(t);
+    }
+  }
+  scenes.sort((a, b) => a - b);
+  return scenes;
+}
+
+async function extractGrayThumbnails(
+  ffmpegBin: string,
+  filePath: string,
+  timestamps: readonly number[]
+): Promise<Uint8Array> {
+  const args = [ffmpegBin, "-nostdin", "-hide_banner", "-v", "error"];
+  for (const t of timestamps) {
+    args.push("-ss", t.toFixed(3), "-i", filePath);
+  }
+  const chains = timestamps.map(
+    (_, i) => `[${i}:v]trim=end_frame=1,setpts=PTS-STARTPTS,scale=${THUMB_SIZE}:${THUMB_SIZE},format=gray[g${i}]`
+  );
+  const concatIn = timestamps.map((_, i) => `[g${i}]`).join("");
+  const fc = `${chains.join(";")};${concatIn}concat=n=${timestamps.length}:v=1:a=0[out]`;
+  args.push("-filter_complex", fc, "-map", "[out]", "-fps_mode", "passthrough", "-f", "rawvideo", "-");
+
+  const proc = Bun.spawn(args, { stdout: "pipe", stderr: "pipe" });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      proc.kill();
+    } catch {
+      // ignore kill errors
+    }
+  }, VIDEO_PROCESS_TIMEOUT_MS);
+
+  try {
+    const [stdoutBuf, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).arrayBuffer(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    if (timedOut) {
+      throw new Error("ffmpeg timed out extracting video thumbnails");
+    }
+    if (exitCode !== 0) {
+      throw new Error(`ffmpeg thumbnail extraction failed (${exitCode}): ${stderr.trim() || "unknown error"}`);
+    }
+    return new Uint8Array(stdoutBuf);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 async function runProcess(
   args: string[],
   timeoutMs: number,
-  options?: { captureStdout?: boolean }
+  options?: { captureStdout?: boolean; captureStderr?: boolean }
 ): Promise<{ stdout: string; stderr: string; exitCode: number; timedOut: boolean }> {
   const proc = Bun.spawn(args, {
     stdout: options?.captureStdout ? "pipe" : "ignore",
@@ -520,7 +816,29 @@ export async function saveNormalizedVideo(
       );
     }
 
-    const segments = planVideoStoryboards(metadata.durationSec, metadata.width, metadata.height);
+    let segments: VideoStoryboardSegment[];
+    if (metadata.durationSec > SMART_DETECT_MIN_DURATION_SEC) {
+      const ratio = metadata.width / metadata.height;
+      const maxPerSheet = ratio < 0.8 || ratio > 1.25 ? 8 : 9;
+      const maxSheets = metadata.durationSec <= 30 ? 1 : metadata.durationSec <= 90 ? 2 : 3;
+      const maxFinalFrames = maxSheets * maxPerSheet;
+      const scenes = await detectSceneChanges(ffmpegBin, rawPath);
+      const candidates = selectCandidateTimestamps(metadata.durationSec, scenes, maxFinalFrames);
+      const thumbs = await extractGrayThumbnails(
+        ffmpegBin,
+        rawPath,
+        candidates.map((c) => c.time)
+      );
+      const finalCandidates = deduplicateAndCapCandidates(candidates, thumbs, maxFinalFrames);
+      segments = buildVideoSegmentsFromTimestamps(
+        finalCandidates.map((c) => c.time),
+        metadata.durationSec,
+        metadata.width,
+        metadata.height
+      );
+    } else {
+      segments = planVideoStoryboards(metadata.durationSec, metadata.width, metadata.height);
+    }
     if (segments.length === 0) {
       throw new Error(`${label} video dimensions are invalid`);
     }
