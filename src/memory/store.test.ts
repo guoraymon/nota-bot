@@ -1,4 +1,8 @@
+import { Database } from "bun:sqlite";
 import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   cleanTurnBotReply,
   cleanTurnUserText,
@@ -450,5 +454,117 @@ describe("MemoryStore & rules", () => {
     expect(cleanTurnUserText(rawUser)).toBe("[群成员 Bob]: 帮我看看这个");
     expect(cleanTurnBotReply("没问题 [sticker:ok]")).toBe("没问题");
     expect(cleanTurnBotReply("[sticker:happy]")).toBeUndefined();
+  });
+
+  test("migrates legacy memory_turns table to add mentions_json and persists mentions", () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-mem-migrate-"));
+    const dbPath = join(dir, "memory.db");
+    try {
+      const legacy = new Database(dbPath);
+      legacy.exec(`
+        CREATE TABLE memory_turns (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          session_id TEXT NOT NULL,
+          channel TEXT NOT NULL,
+          is_group INTEGER NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'chat',
+          speaker_id TEXT,
+          speaker_name TEXT,
+          user_text TEXT NOT NULL,
+          bot_reply TEXT,
+          created_at INTEGER NOT NULL
+        );
+      `);
+      legacy.close();
+
+      store = new MemoryStore({ dbPath });
+      const appended = store.appendTurn({
+        sessionId: "qq-group-mig",
+        channel: "qq",
+        isGroup: true,
+        speakerId: "u_guo",
+        speakerName: "郭世盛",
+        mentions: [
+          { id: "u_liu", name: "后端-刘振南" },
+          { id: "u_liu", name: "重复" },
+        ],
+        userText: "@后端-刘振南 帮他查一下",
+      })!;
+      expect(appended.mentions).toEqual([{ id: "u_liu", name: "后端-刘振南" }]);
+
+      const reloaded = store.listTurnsAfter("qq-group-mig", 0);
+      expect(reloaded).toHaveLength(1);
+      expect(reloaded[0]!.mentions).toEqual([{ id: "u_liu", name: "后端-刘振南" }]);
+    } finally {
+      store?.close();
+      store = undefined;
+      try {
+        rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+      } catch {
+        // Windows may briefly keep SQLite WAL handles locked on temp dirs
+      }
+    }
+  });
+
+  test("applyConsolidation enforces speaker/mention membership and rejects bot-only evidence", () => {
+    store = new MemoryStore({ dbPath: ":memory:" });
+    const tUser = store.appendTurn({
+      sessionId: "qq-group-guard",
+      channel: "qq",
+      isGroup: true,
+      kind: "ambient",
+      speakerId: "u_guo",
+      speakerName: "郭世盛",
+      mentions: [{ id: "u_liu", name: "后端-刘振南" }],
+      userText: "@后端-刘振南 负责这个模块",
+    })!;
+    const tBotOnly = store.appendTurn({
+      sessionId: "qq-group-guard",
+      channel: "qq",
+      isGroup: true,
+      kind: "chat",
+      userText: "",
+      botReply: "徐哥，台北北投今天多云",
+    })!;
+
+    const res = store.applyConsolidation({
+      sessionId: "qq-group-guard",
+      channel: "qq",
+      isGroup: true,
+      turns: [tUser, tBotOnly],
+      operations: [
+        // Allowed: memberId appears in turn.mentions
+        {
+          op: "add",
+          about: "member",
+          memberId: "u_liu",
+          content: "刘振南负责这个模块",
+          evidenceTurnId: tUser.id,
+        },
+        // Rejected: memberId absent from window speakers and mentions
+        {
+          op: "add",
+          about: "member",
+          memberId: "u_ghost",
+          content: "不应该写入未知成员",
+          evidenceTurnId: tUser.id,
+        },
+        // Rejected: bot-only turn cannot be sole evidence
+        {
+          op: "add",
+          about: "member",
+          memberId: "u_guo",
+          content: "不应该引用纯 Bot 回复",
+          evidenceTurnId: tBotOnly.id,
+        },
+      ],
+    });
+
+    expect(res.appliedCount).toBe(1);
+    expect(res.skippedCount).toBe(2);
+    expect(res.createdIds).toHaveLength(1);
+    const saved = store.getById(res.createdIds[0]!)!;
+    expect(saved.subject).toEqual({ kind: "member", channel: "qq", userId: "u_liu" });
+    expect(saved.trust).toBe("reported");
   });
 });

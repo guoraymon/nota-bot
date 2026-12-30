@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import type { AgentAskOptions, AgentBridge } from "../agent-bridge";
-import { MemoryConsolidator, parseConsolidationOutput } from "./consolidator";
+import { buildConsolidationPrompt, MemoryConsolidator, parseConsolidationOutput } from "./consolidator";
 import { MemoryStore } from "./store";
 
 describe("MemoryConsolidator", () => {
@@ -262,5 +262,30 @@ describe("MemoryConsolidator", () => {
     expect(calls).toBe(1);
     expect(r1?.status).toBe("succeeded");
     expect(r2).toBeUndefined();
+  });
+
+  test("buildConsolidationPrompt renders mention IDs and includes anti-misattribution rules", () => {
+    const prompt = buildConsolidationPrompt({
+      isGroup: true,
+      existingFacts: [],
+      turns: [
+        {
+          id: 42,
+          sessionId: "qq-group-1",
+          channel: "qq",
+          isGroup: true,
+          kind: "ambient",
+          speakerId: "u_guo",
+          speakerName: "郭世盛",
+          mentions: [{ id: "u_liu", name: "刘振南" }],
+          userText: "@刘振南 先帮他查一下吧，他在台北",
+          createdAt: new Date(2026, 11, 30, 15, 51).getTime(),
+        },
+      ],
+    });
+    expect(prompt).toContain("[#42] [15:51] [旁听] 郭世盛(u_guo): @刘振南 先帮他查一下吧，他在台北 [提及: 刘振南(u_liu)]");
+    expect(prompt).toContain("严禁错挂到其他成员 ID 下");
+    expect(prompt).toContain("绝不把 Bot 自己的猜测、误答或道歉当作事实来源");
+    expect(prompt).toContain("质疑/纠错");
   });
 });

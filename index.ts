@@ -476,6 +476,7 @@ for (const [idx, channel] of enabledChannels.entries()) {
             kind: "ambient",
             speakerId: entry.speakerId,
             speakerName: entry.speakerName,
+            mentions: entry.mentions,
             userText: entry.text,
             createdAt: entry.timestamp,
           });

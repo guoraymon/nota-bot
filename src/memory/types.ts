@@ -51,6 +51,11 @@ export interface MemoryView {
   readonly userId?: string;
 }
 
+export interface MemoryTurnMention {
+  readonly id: string;
+  readonly name: string;
+}
+
 export type MemoryTurnKind = "chat" | "ambient";
 
 export interface MemoryTurn {
@@ -61,6 +66,7 @@ export interface MemoryTurn {
   readonly kind: MemoryTurnKind;
   readonly speakerId?: string;
   readonly speakerName?: string;
+  readonly mentions?: readonly MemoryTurnMention[];
   readonly userText: string;
   readonly botReply?: string;
   readonly createdAt: number;

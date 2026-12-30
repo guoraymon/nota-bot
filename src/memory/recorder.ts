@@ -95,6 +95,7 @@ export class MemoryTurnRecorder {
             kind: "chat",
             speakerId,
             speakerName,
+            mentions: actor?.mentions,
             userText,
             botReply,
           });

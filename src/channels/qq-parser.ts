@@ -38,6 +38,11 @@ export interface QQAttachmentLike {
   asrText?: string;
 }
 
+export interface QQMentionedUser {
+  readonly id: string;
+  readonly name: string;
+}
+
 export interface ExtractedQQInput {
   /** Current message text (plus voice ASR / video / file placeholders; excludes image placeholders). */
   text: string;
@@ -49,6 +54,8 @@ export interface ExtractedQQInput {
   imageUrls: string[];
   /** Deduplicated video URLs from quoted message and current message (empty for commands). */
   videoUrls: string[];
+  /** Deduplicated non-bot, non-@all mentioned users from the current message (empty for commands). */
+  mentionedUsers: QQMentionedUser[];
   /** Whether the current message carries any attachment. */
   hasMedia: boolean;
   /** True when the current message has no human text and no voice ASR text. */
@@ -344,6 +351,32 @@ export function mergeQQImageUrls(
   return [...keptBackground, ...keptCurrent];
 }
 
+export function extractQQMentionedUsers(
+  mentions?: QQBotInboundMessage["mentions"]
+): QQMentionedUser[] {
+  if (!Array.isArray(mentions)) return [];
+  const seen = new Set<string>();
+  const result: QQMentionedUser[] = [];
+  for (const m of mentions) {
+    if (!m || m.is_you === true || m.scope === "all") continue;
+    let id: string | undefined;
+    for (const candidate of [m.member_openid, m.user_openid, m.id]) {
+      if (typeof candidate === "string") {
+        const trimmed = candidate.trim();
+        if (trimmed) {
+          id = trimmed;
+          break;
+        }
+      }
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = (m.nickname ?? m.username ?? "").trim() || id.slice(0, 8);
+    result.push({ id, name });
+  }
+  return result;
+}
+
 export function extractQQInput(params: {
   msg: Pick<
     QQBotInboundMessage,
@@ -355,6 +388,7 @@ export function extractQQInput(params: {
   const { msg, quote, refEntry } = params;
   const normalizedText = normalizeQQMentions(msg.content ?? "", msg.mentions);
   const isCommand = QQ_ALL_COMMANDS.has(normalizedText);
+  const mentionedUsers = isCommand ? [] : extractQQMentionedUsers(msg.mentions);
 
   const currentAtts = summarizeAttachments(msg.attachments, {
     collectImages: !isCommand,
@@ -411,6 +445,7 @@ export function extractQQInput(params: {
       combinedText: rawText,
       imageUrls: [],
       videoUrls: [],
+      mentionedUsers: [],
       hasMedia: false,
       isMediaOnly: false,
       isReplyToBot,
@@ -449,6 +484,7 @@ export function extractQQInput(params: {
     combinedText,
     imageUrls,
     videoUrls,
+    mentionedUsers,
     hasMedia,
     isMediaOnly,
     isReplyToBot,
@@ -472,13 +508,21 @@ export function resolveQQRawContent(parsed: {
 
 export function mergeQQBatch<TMeta>(
   items: readonly QQBatchItem<TMeta>[]
-): { rawContent: string; imageUrls: string[]; videoUrls: string[]; latest: TMeta } {
+): {
+  rawContent: string;
+  imageUrls: string[];
+  videoUrls: string[];
+  mentionedUsers: QQMentionedUser[];
+  latest: TMeta;
+} {
   if (items.length === 0) {
     throw new Error("Cannot merge an empty QQ batch");
   }
   const texts: string[] = [];
   const imageUrls: string[] = [];
   const videoUrls: string[] = [];
+  const mentionedUsers: QQMentionedUser[] = [];
+  const seenMentionIds = new Set<string>();
   for (const item of items) {
     const trimmed = item.parsed.combinedText.trim();
     if (trimmed) {
@@ -497,12 +541,19 @@ export function mergeQQBatch<TMeta>(
         videoUrls.push(url);
       }
     }
+    for (const user of item.parsed.mentionedUsers) {
+      if (!seenMentionIds.has(user.id)) {
+        seenMentionIds.add(user.id);
+        mentionedUsers.push(user);
+      }
+    }
   }
   const combinedText = texts.join("\n");
   return {
     rawContent: resolveQQRawContent({ combinedText, imageUrls, videoUrls }),
     imageUrls: imageUrls.slice(0, MAX_QQ_IMAGES_PER_BATCH),
     videoUrls: videoUrls.slice(0, MAX_QQ_VIDEOS_PER_BATCH),
+    mentionedUsers,
     latest: items[items.length - 1]!.meta,
   };
 }

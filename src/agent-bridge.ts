@@ -70,6 +70,11 @@ export function killProcessTree(proc: Bun.Subprocess): void {
   proc.kill();
 }
 
+export interface AgentActorMention {
+  readonly id: string;
+  readonly name: string;
+}
+
 export interface AgentActorContext {
   channel: "qq" | "dingtalk" | "other";
   isGroup: boolean;
@@ -78,6 +83,7 @@ export interface AgentActorContext {
   userName?: string;
   isOwner?: boolean;
   deliveryTarget?: DeliveryTarget;
+  mentions?: readonly AgentActorMention[];
 }
 
 export interface AgentAskOptions {

@@ -42,6 +42,7 @@ import {
   normalizeQQMentions,
   resolveQQRawContent,
   type QQBatchItem,
+  type QQMentionedUser,
 } from "./qq-parser";
 import { getMediaUserErrorMessage, ingestInboundMedia, type VideoCache } from "../media";
 
@@ -69,6 +70,7 @@ export interface QQChannelOptions {
     sessionId: string;
     speakerId: string;
     speakerName: string;
+    mentions?: readonly QQMentionedUser[];
     text: string;
     timestamp: number;
   }) => void;
@@ -477,6 +479,7 @@ interface PendingQQMeta {
   triggerKind: QQTriggerKind;
   wasMentioned?: boolean;
   isReplyToBot?: boolean;
+  mentions?: readonly QQMentionedUser[];
 }
 
 interface PendingGroupTurn {
@@ -754,6 +757,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       userName: meta.senderName,
       isOwner,
       deliveryTarget,
+      mentions: meta.mentions && meta.mentions.length > 0 ? meta.mentions : undefined,
     };
 
     const subtaskNotices: string[] = [];
@@ -861,7 +865,13 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         merged.rawContent,
         merged.imageUrls,
         merged.videoUrls,
-        { ...merged.latest, triggerKind: "direct", wasMentioned, isReplyToBot },
+        {
+          ...merged.latest,
+          triggerKind: "direct",
+          wasMentioned,
+          isReplyToBot,
+          mentions: merged.mentionedUsers.length > 0 ? merged.mentionedUsers : undefined,
+        },
         items.length,
         batchMessageIds
       );
@@ -893,6 +903,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
     };
     const msgTimestamp = Date.parse(msg.timestamp) || Date.now();
     const rawContent = resolveQQRawContent(parsed);
+    const mentionedUsers = parsed.mentionedUsers.length > 0 ? parsed.mentionedUsers : undefined;
 
     let alreadyRecorded = false;
     if (isGroup && mention && !mention.shouldAnswer) {
@@ -923,6 +934,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
             sessionId,
             speakerId: msg.author.id,
             speakerName: senderName,
+            mentions: mentionedUsers,
             text: parsed.historySummary,
             timestamp: msgTimestamp,
           });
@@ -951,6 +963,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
               sessionId,
               speakerId: msg.author.id,
               speakerName: senderName,
+              mentions: mentionedUsers,
               text: parsed.historySummary,
               timestamp: msgTimestamp,
             });
@@ -991,6 +1004,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
           triggerKind,
           wasMentioned: false,
           isReplyToBot: false,
+          mentions: mentionedUsers,
         };
         const timing =
           triggerKind === "followup"
@@ -1043,6 +1057,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       triggerKind: "direct",
       wasMentioned: Boolean(isGroup && mention?.wasMentioned),
       isReplyToBot: Boolean(isGroup && (parsed.isReplyToBot || mention?.implicit)),
+      mentions: mentionedUsers,
     };
 
     const batchKey = `${sessionId}::${msg.author.id}`;

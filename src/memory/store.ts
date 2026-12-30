@@ -26,6 +26,7 @@ import type {
   MemoryTrust,
   MemoryTurn,
   MemoryTurnKind,
+  MemoryTurnMention,
   MemoryView,
   PendingTurnSession,
 } from "./types";
@@ -62,6 +63,7 @@ interface TurnRow {
   kind: string;
   speaker_id: string | null;
   speaker_name: string | null;
+  mentions_json: string;
   user_text: string;
   bot_reply: string | null;
   created_at: number;
@@ -113,6 +115,7 @@ export interface AppendTurnInput {
   kind?: MemoryTurnKind;
   speakerId?: string;
   speakerName?: string;
+  mentions?: readonly MemoryTurnMention[];
   userText: string;
   botReply?: string;
   createdAt?: number;
@@ -140,7 +143,34 @@ function generateDreamRunId(): string {
   return `drm_${randomBytes(4).toString("hex")}`;
 }
 
+function normalizeTurnMentions(raw?: readonly MemoryTurnMention[]): MemoryTurnMention[] {
+  if (!raw || raw.length === 0) return [];
+  const seen = new Set<string>();
+  const result: MemoryTurnMention[] = [];
+  for (const item of raw) {
+    if (!item || typeof item.id !== "string") continue;
+    const id = item.id.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    result.push({ id, name: name || id.slice(0, 8) });
+  }
+  return result;
+}
+
+function parseTurnMentions(rawJson?: string | null): MemoryTurnMention[] {
+  if (!rawJson) return [];
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed)) return [];
+    return normalizeTurnMentions(parsed as MemoryTurnMention[]);
+  } catch {
+    return [];
+  }
+}
+
 function rowToTurn(row: TurnRow): MemoryTurn {
+  const mentions = parseTurnMentions(row.mentions_json);
   return {
     id: row.id,
     sessionId: row.session_id,
@@ -149,6 +179,7 @@ function rowToTurn(row: TurnRow): MemoryTurn {
     kind: row.kind === "ambient" ? "ambient" : "chat",
     speakerId: row.speaker_id ?? undefined,
     speakerName: row.speaker_name ?? undefined,
+    mentions: mentions.length > 0 ? mentions : undefined,
     userText: row.user_text,
     botReply: row.bot_reply ?? undefined,
     createdAt: row.created_at,
@@ -318,6 +349,7 @@ export class MemoryStore {
         kind TEXT NOT NULL DEFAULT 'chat',
         speaker_id TEXT,
         speaker_name TEXT,
+        mentions_json TEXT NOT NULL DEFAULT '[]',
         user_text TEXT NOT NULL,
         bot_reply TEXT,
         created_at INTEGER NOT NULL
@@ -358,6 +390,11 @@ export class MemoryStore {
       CREATE INDEX IF NOT EXISTS idx_memory_dream_runs_session
         ON memory_dream_runs (session_id, status, started_at DESC);
     `);
+
+    const turnCols = this.db.query("PRAGMA table_info(memory_turns)").all() as Array<{ name: string }>;
+    if (!turnCols.some((c) => c.name === "mentions_json")) {
+      this.db.exec("ALTER TABLE memory_turns ADD COLUMN mentions_json TEXT NOT NULL DEFAULT '[]';");
+    }
   }
 
   save(input: SaveMemoryInput): { ok: true; fact: MemoryFact } | { ok: false; error: string } {
@@ -553,12 +590,13 @@ export class MemoryStore {
     }
     const createdAt = input.createdAt ?? Date.now();
     const kind: MemoryTurnKind = input.kind === "ambient" ? "ambient" : "chat";
+    const mentions = normalizeTurnMentions(input.mentions);
     const info = this.db
       .prepare(
         `
         INSERT INTO memory_turns (
-          session_id, channel, is_group, kind, speaker_id, speaker_name, user_text, bot_reply, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          session_id, channel, is_group, kind, speaker_id, speaker_name, mentions_json, user_text, bot_reply, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `
       )
       .run(
@@ -568,6 +606,7 @@ export class MemoryStore {
         kind,
         input.speakerId ?? null,
         input.speakerName ?? null,
+        JSON.stringify(mentions),
         userText,
         botReply ?? null,
         createdAt
@@ -581,6 +620,7 @@ export class MemoryStore {
       kind,
       speakerId: input.speakerId,
       speakerName: input.speakerName,
+      mentions: mentions.length > 0 ? mentions : undefined,
       userText,
       botReply,
       createdAt,
@@ -796,9 +836,22 @@ export class MemoryStore {
     const now = input.now ?? Date.now();
     const tx = this.db.transaction((): ConsolidationApplyResult => {
       const turnMap = new Map<number, MemoryTurn>();
+      const allowedMemberIds = new Set<string>();
       for (const turn of input.turns) {
         if (turn.sessionId === input.sessionId) {
           turnMap.set(turn.id, turn);
+          const speakerId = turn.speakerId?.trim();
+          if (speakerId) {
+            allowedMemberIds.add(speakerId);
+          }
+          if (turn.mentions) {
+            for (const m of turn.mentions) {
+              const mentionId = m.id?.trim();
+              if (mentionId) {
+                allowedMemberIds.add(mentionId);
+              }
+            }
+          }
         }
       }
 
@@ -846,6 +899,10 @@ export class MemoryStore {
           skip(i, `证据素材 ${op.evidenceTurnId} 不在本次窗口内`);
           continue;
         }
+        if (!evidenceTurn.userText.trim()) {
+          skip(i, `证据轮次 ${op.evidenceTurnId} 仅有 Bot 回复，不能单独作为事实来源`);
+          continue;
+        }
 
         const validated = validateMemoryContent(op.content);
         if (!validated.ok) {
@@ -856,6 +913,11 @@ export class MemoryStore {
         const tags = normalizeTags(op.tags);
 
         if (op.op === "add") {
+          const requestedMemberId = op.about === "member" ? op.memberId?.trim() : undefined;
+          if (requestedMemberId && !allowedMemberIds.has(requestedMemberId)) {
+            skip(i, `目标成员 ${requestedMemberId} 未在本次对话窗口的发言人或提及成员中出现`);
+            continue;
+          }
           const targetRes = resolveConsolidationTarget({
             turn: evidenceTurn,
             about: op.about,
@@ -926,6 +988,13 @@ export class MemoryStore {
         }
 
         // op === "supersede"
+        const requestedMemberId = op.about === "member" ? op.memberId?.trim() : undefined;
+        const matchesExistingMember =
+          existing.subject.kind === "member" && existing.subject.userId === requestedMemberId;
+        if (requestedMemberId && !allowedMemberIds.has(requestedMemberId) && !matchesExistingMember) {
+          skip(i, `目标成员 ${requestedMemberId} 未在本次对话窗口的发言人或提及成员中出现`);
+          continue;
+        }
         const targetRes = resolveConsolidationTarget({
           turn: evidenceTurn,
           about: op.about,

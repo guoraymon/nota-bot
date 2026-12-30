@@ -430,6 +430,61 @@ describe("extractQQInput & batch helpers", () => {
     expect(merged.latest).toEqual({ id: 2 });
   });
 
+  test("extractQQInput extracts deduplicated mentionedUsers excluding bot and @all, and mergeQQBatch merges them", () => {
+    const first = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_MESSAGE_CREATE",
+        content: "<@BOT> <@M1> <@U2> <@NO_NAME> 你好",
+        mentions: [
+          { is_you: true, id: "BOT", nickname: "小怜" },
+          { scope: "all" },
+          { is_you: false, member_openid: "M1", id: "ID1", nickname: "后端-刘振南" },
+          { is_you: false, member_openid: "M1", id: "ID1_DUP", nickname: "重复" },
+          { is_you: false, user_openid: "U2", id: "ID2", username: "Alice" },
+          { is_you: false, id: "NO_NAME_OPENID" },
+        ],
+      },
+    });
+    expect(first.mentionedUsers).toEqual([
+      { id: "M1", name: "后端-刘振南" },
+      { id: "U2", name: "Alice" },
+      { id: "NO_NAME_OPENID", name: "NO_NAME_" },
+    ]);
+
+    const cmd = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        content: "<@BOT> /reset",
+        mentions: [
+          { is_you: true, id: "BOT" },
+          { is_you: false, member_openid: "M1", nickname: "后端-刘振南" },
+        ],
+      },
+    });
+    expect(cmd.mentionedUsers).toEqual([]);
+
+    const second = extractQQInput({
+      msg: {
+        rawEventType: "GROUP_AT_MESSAGE_CREATE",
+        content: "<@U2> <@M3> 补充",
+        mentions: [
+          { is_you: false, user_openid: "U2", nickname: "Alice" },
+          { is_you: false, member_openid: "M3", nickname: "Bob" },
+        ],
+      },
+    });
+    const merged = mergeQQBatch([
+      { parsed: first, meta: { id: 1 } },
+      { parsed: second, meta: { id: 2 } },
+    ]);
+    expect(merged.mentionedUsers).toEqual([
+      { id: "M1", name: "后端-刘振南" },
+      { id: "U2", name: "Alice" },
+      { id: "NO_NAME_OPENID", name: "NO_NAME_" },
+      { id: "M3", name: "Bob" },
+    ]);
+  });
+
   test("stripQQBotMentions removes self openid/appId mentions while keeping other mentions", () => {
     const cleaned = stripQQBotMentions(
       "<@781E2AB52545388EEA7AE2F7C1F95502> <@!MEM_SELF> <@USER_SELF> <@1906840069> 你看 <@OTHER_OPENID> 说的对吗",
