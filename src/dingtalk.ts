@@ -1,4 +1,3 @@
-import { rmSync } from "node:fs";
 import { DWClient, TOPIC_ROBOT, type DWClientDownStream } from "dingtalk-stream";
 import type { AgentBridge } from "./agent-bridge";
 import { splitMarkdownChunks } from "./delivery";
@@ -18,7 +17,7 @@ import {
   type DingTalkBatchItem,
   type DingTalkRobotMessage,
 } from "./dingtalk-parser";
-import { formatClockTime, VideoLimitError, type VideoCache } from "./media";
+import { getMediaUserErrorMessage, ingestInboundMedia, type VideoCache } from "./media";
 import { MessageBatcher } from "./message-batcher";
 import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
@@ -352,39 +351,24 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     );
 
     const sendReply = createSendReply(meta);
-    const downloadedImages: string[] = [];
-    const subtitleBlocks: string[] = [];
-    const videoMetaLines: string[] = [];
+    let cleanupMedia: (() => void) | undefined;
     try {
-      for (const code of downloadCodes) {
-        downloadedImages.push(await downloadImage(code, meta.robotCode));
-      }
-      for (const code of videoDownloadCodes) {
-        const video = await downloadVideo(code, meta.robotCode, {
-          videoCache: options.videoCache,
-          sessionId: meta.sessionId,
-        });
-        downloadedImages.push(...video.imagePaths);
-        if (video.subtitleText) {
-          subtitleBlocks.push(video.subtitleText);
-        }
-        if (video.videoId) {
-          videoMetaLines.push(`- videoId=${video.videoId}, 时长 ${formatClockTime(video.durationSec)}`);
-        }
-      }
-      const videoMetaContext =
-        videoMetaLines.length > 0
-          ? `[视频元信息（如需放大看某时间段细节，可调用 view_video_frames）]\n${videoMetaLines.join("\n")}`
-          : undefined;
-      const subtitleContext =
-        subtitleBlocks.length > 0
-          ? `[视频内嵌字幕]\n${subtitleBlocks.join("\n---\n")}`
-          : undefined;
-      const prompt = [videoMetaContext, subtitleContext, basePrompt].filter(Boolean).join("\n\n");
+      const media = await ingestInboundMedia({
+        images: downloadCodes,
+        videos: videoDownloadCodes,
+        downloadImage: (code) => downloadImage(code, meta.robotCode),
+        downloadVideo: (code) =>
+          downloadVideo(code, meta.robotCode, {
+            videoCache: options.videoCache,
+            sessionId: meta.sessionId,
+          }),
+      });
+      cleanupMedia = media.cleanup;
+      const prompt = [...media.contextBlocks, basePrompt].filter(Boolean).join("\n\n");
       const reply = await options.agent.ask(meta.sessionId, prompt, {
         systemPromptFile: options.systemPromptFile,
         onProgress: sendReply,
-        images: downloadedImages.length > 0 ? downloadedImages : undefined,
+        images: media.imagePaths.length > 0 ? media.imagePaths : undefined,
         actor: {
           channel: "dingtalk",
           isGroup: meta.isGroup,
@@ -403,20 +387,14 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     } catch (err) {
       console.error(`${meta.logScope} agent bridge error for ${meta.userId}:`, err);
       const fallbackText =
-        err instanceof VideoLimitError ? err.message : "抱歉，处理消息时出错了，请稍后再试。";
+        getMediaUserErrorMessage(err) ?? "抱歉，处理消息时出错了，请稍后再试。";
       try {
         await replyViaWebhook(meta.webhook, fallbackText, meta.atUserId, meta.logMeta);
       } catch (replyErr) {
         console.error(`${meta.logScope} failed to send error reply:`, replyErr);
       }
     } finally {
-      for (const imgPath of downloadedImages) {
-        try {
-          rmSync(imgPath, { force: true });
-        } catch {
-          // ignore cleanup errors
-        }
-      }
+      cleanupMedia?.();
     }
   };
 

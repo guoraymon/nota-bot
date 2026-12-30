@@ -2,12 +2,9 @@ import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { extractTitle, hasMarkdown, normalizeDingTalkMarkdown } from "./dingtalk-format";
 import {
-  MAX_VIDEO_BYTES,
+  fetchAndNormalizeVideo,
   MEDIA_DIR,
   saveNormalizedImage,
-  saveNormalizedVideo,
-  VIDEO_FETCH_TIMEOUT_MS,
-  VideoLimitError,
   type NormalizedVideoResult,
   type VideoCache,
 } from "./media";
@@ -188,25 +185,8 @@ export function createDingTalkOpenApiClient(
     cacheCtx?: { videoCache?: VideoCache; sessionId?: string }
   ): Promise<NormalizedVideoResult> {
     const downloadUrl = await fetchDownloadUrl(downloadCode, robotCode);
-    const fileRes = await fetchFn(downloadUrl, {
-      signal: AbortSignal.timeout(VIDEO_FETCH_TIMEOUT_MS),
-    });
-    if (!fileRes.ok) {
-      throw new Error(`DingTalk video fetch failed (${fileRes.status})`);
-    }
-    const contentLength = Number(fileRes.headers.get("content-length") ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > MAX_VIDEO_BYTES) {
-      const mb = (contentLength / (1024 * 1024)).toFixed(1);
-      const limitMb = Math.round(MAX_VIDEO_BYTES / (1024 * 1024));
-      throw new VideoLimitError(
-        "size",
-        `视频体积过大（${mb}MB），当前仅支持 ${limitMb}MB 以内的短视频。`
-      );
-    }
-    const bytes = new Uint8Array(await fileRes.arrayBuffer());
-    return saveNormalizedVideo(bytes, {
-      contentType: fileRes.headers.get("content-type"),
-      url: downloadUrl,
+    return fetchAndNormalizeVideo(downloadUrl, {
+      fetch: fetchFn,
       dir: options.mediaDir,
       sourceLabel: "DingTalk",
       videoCache: cacheCtx?.videoCache,

@@ -41,7 +41,7 @@ import {
   resolveQQRawContent,
   type QQBatchItem,
 } from "./qq-parser";
-import { formatClockTime, VideoLimitError, type VideoCache } from "../media";
+import { getMediaUserErrorMessage, ingestInboundMedia, type VideoCache } from "../media";
 
 export { QQ_PASSTHROUGH_COMMANDS };
 
@@ -720,40 +720,25 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       deliveryTarget,
     };
 
-    const downloadedImages: string[] = [];
-    const subtitleBlocks: string[] = [];
-    const videoMetaLines: string[] = [];
+    let cleanupMedia: (() => void) | undefined;
     try {
-      for (const url of effectiveImageUrls) {
-        downloadedImages.push(await downloadQQImage(url));
-      }
-      for (const url of effectiveVideoUrls) {
-        const video = await downloadQQVideo(url, {
-          videoCache: options.videoCache,
-          sessionId: meta.sessionId,
-        });
-        downloadedImages.push(...video.imagePaths);
-        if (video.subtitleText) {
-          subtitleBlocks.push(video.subtitleText);
-        }
-        if (video.videoId) {
-          videoMetaLines.push(`- videoId=${video.videoId}, 时长 ${formatClockTime(video.durationSec)}`);
-        }
-      }
-      const videoMetaContext =
-        videoMetaLines.length > 0
-          ? `[视频元信息（如需放大看某时间段细节，可调用 view_video_frames）]\n${videoMetaLines.join("\n")}`
-          : undefined;
-      const subtitleContext =
-        subtitleBlocks.length > 0
-          ? `[视频内嵌字幕]\n${subtitleBlocks.join("\n---\n")}`
-          : undefined;
-      const prompt = [unreadContext, videoMetaContext, subtitleContext, turnHint, basePrompt]
+      const media = await ingestInboundMedia({
+        images: effectiveImageUrls,
+        videos: effectiveVideoUrls,
+        downloadImage: (url) => downloadQQImage(url),
+        downloadVideo: (url) =>
+          downloadQQVideo(url, {
+            videoCache: options.videoCache,
+            sessionId: meta.sessionId,
+          }),
+      });
+      cleanupMedia = media.cleanup;
+      const prompt = [unreadContext, ...media.contextBlocks, turnHint, basePrompt]
         .filter(Boolean)
         .join("\n\n");
       const reply = await agent.ask(meta.sessionId, prompt, {
         systemPromptFile,
-        images: downloadedImages.length > 0 ? downloadedImages : undefined,
+        images: media.imagePaths.length > 0 ? media.imagePaths : undefined,
         onProgress: async (text) => {
           await sendReply(meta.sessionId, meta.replyTarget, text);
         },
@@ -779,7 +764,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       console.error(`${scopeLabel} agent bridge error for ${meta.authorId}:`, err);
       if (meta.triggerKind === "direct") {
         const fallbackText =
-          err instanceof VideoLimitError ? err.message : "抱歉，处理消息时出错了，请稍后再试。";
+          getMediaUserErrorMessage(err) ?? "抱歉，处理消息时出错了，请稍后再试。";
         try {
           await sendReplyTextOnly(meta.sessionId, meta.replyTarget, fallbackText);
         } catch (replyErr) {
@@ -787,13 +772,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         }
       }
     } finally {
-      for (const imgPath of downloadedImages) {
-        try {
-          rmSync(imgPath, { force: true });
-        } catch {
-          // ignore cleanup errors
-        }
-      }
+      cleanupMedia?.();
       releaseBusy?.();
     }
   };

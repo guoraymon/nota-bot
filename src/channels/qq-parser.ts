@@ -6,12 +6,9 @@ import type {
 } from "@tencent-connect/qqbot-nodejs";
 import {
   detectImageFormat,
+  fetchAndNormalizeVideo,
   isVideoExtension,
-  MAX_VIDEO_BYTES,
   saveNormalizedImage,
-  saveNormalizedVideo,
-  VIDEO_FETCH_TIMEOUT_MS,
-  VideoLimitError,
   type ImageFormat,
   type NormalizedVideoResult,
   type VideoCache,
@@ -558,25 +555,7 @@ export async function downloadQQVideo(
   if (!url) {
     throw new Error(`Invalid QQ video URL: ${rawUrl}`);
   }
-  const res = await fetch(url, {
-    signal: AbortSignal.timeout(VIDEO_FETCH_TIMEOUT_MS),
-  });
-  if (!res.ok) {
-    throw new Error(`QQ video download failed (${res.status}): ${url}`);
-  }
-  const contentLength = Number(res.headers.get("content-length") ?? "0");
-  if (Number.isFinite(contentLength) && contentLength > MAX_VIDEO_BYTES) {
-    const mb = (contentLength / (1024 * 1024)).toFixed(1);
-    const limitMb = Math.round(MAX_VIDEO_BYTES / (1024 * 1024));
-    throw new VideoLimitError(
-      "size",
-      `视频体积过大（${mb}MB），当前仅支持 ${limitMb}MB 以内的短视频。`
-    );
-  }
-  const bytes = new Uint8Array(await res.arrayBuffer());
-  return saveNormalizedVideo(bytes, {
-    contentType: res.headers.get("content-type"),
-    url,
+  return fetchAndNormalizeVideo(url, {
     sourceLabel: "QQ",
     videoCache: options?.videoCache,
     sessionId: options?.sessionId,
