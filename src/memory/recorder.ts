@@ -1,4 +1,4 @@
-import type { AgentAskOptions, AgentBridge } from "../agent-bridge";
+import type { AgentActorContext, AgentAskOptions, AgentBridge } from "../agent-bridge";
 import { cleanTurnBotReply, cleanTurnUserText } from "./rules";
 import type { MemoryStore } from "./store";
 import { inferMemoryContext } from "./tools";
@@ -25,12 +25,53 @@ export class MemoryTurnRecorder {
     this.logger = options.logger ?? console;
   }
 
+  private recordBotOnlyTurn(
+    sessionId: string,
+    rawReply: string,
+    actor?: AgentActorContext
+  ): void {
+    try {
+      const botReply = cleanTurnBotReply(rawReply);
+      if (!botReply) {
+        return;
+      }
+      const inferred = actor ? undefined : inferMemoryContext(sessionId).actor;
+      const channel = actor?.channel ?? inferred?.channel ?? "other";
+      const isGroup = actor?.isGroup ?? inferred?.isGroup ?? false;
+
+      this.store.appendTurn({
+        sessionId,
+        channel,
+        isGroup,
+        kind: "chat",
+        userText: "",
+        botReply,
+      });
+    } catch (err) {
+      this.logger.warn(`[MemoryRecorder] failed to record async reply for ${sessionId}:`, err);
+    }
+  }
+
   wrap(agent: AgentBridge): AgentBridge {
     return {
       ask: async (sessionId: string, prompt: string, options?: AgentAskOptions): Promise<string> => {
-        const reply = await agent.ask(sessionId, prompt, options);
         const trimmed = prompt.trim();
-        if (options?.ephemeral || options?.bare || SKIP_COMMANDS.has(trimmed)) {
+        const shouldRecord =
+          !options?.ephemeral && !options?.bare && !SKIP_COMMANDS.has(trimmed);
+        const originalOnProgress = options?.onProgress;
+        const effectiveOptions =
+          shouldRecord && originalOnProgress
+            ? {
+                ...options,
+                onProgress: async (text: string) => {
+                  await originalOnProgress(text);
+                  this.recordBotOnlyTurn(sessionId, text, options.actor);
+                },
+              }
+            : options;
+
+        const reply = await agent.ask(sessionId, prompt, effectiveOptions);
+        if (!shouldRecord) {
           return reply;
         }
 

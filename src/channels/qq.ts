@@ -778,6 +778,12 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         images: media.imagePaths.length > 0 ? media.imagePaths : undefined,
         onProgress: async (text) => {
           await sendReply(meta.sessionId, meta.replyTarget, text);
+          if (meta.isGroup && !isCommand) {
+            const cleanReply = stickers ? stickers.extract(text).text : text;
+            if (cleanReply) {
+              groupContext.recordBotReply(meta.sessionId, cleanReply);
+            }
+          }
         },
         onSubtaskNotice: (notice) => {
           const trimmed = notice.trim();
