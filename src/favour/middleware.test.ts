@@ -27,45 +27,52 @@ describe("FavourMiddleware", () => {
     return { agent, calls };
   }
 
-  test("injects <favour> on first turn, dedups same level, re-injects on level change", async () => {
+  test("skips baseline 普通 on first turn, injects on cold every turn, and notifies recovery to 普通", async () => {
     store = new FavourStore({ dbPath: ":memory:" });
     const logs: string[] = [];
     const middleware = new FavourMiddleware({ store, logger: { log: (m) => logs.push(m) } });
     const spy = createSpyAgent([
       "你好呀。",
-      "收到。",
       "这话不太合适。\n[favour:-8|粗口辱骂]",
       "有事直说。",
+      "行，那先不计较了。\n[favour:+3|道歉]",
       "嗯。",
+      "你好。",
     ]);
     const wrapped = middleware.wrap(spy.agent);
     const actor = { channel: "dingtalk" as const, isGroup: true, userId: "u1", userName: "小明" };
 
-    // Turn 1: first encounter -> injected (普通)
+    // Turn 1: baseline 普通 (score 0) -> NOT injected to preserve persona voice
     await wrapped.ask("s1", "hello", { actor });
-    expect(spy.calls[0]?.prompt).toContain("<favour>");
-    expect(spy.calls[0]?.prompt).toContain("普通");
+    expect(spy.calls[0]?.prompt).toBe("hello");
 
-    // Turn 2: unchanged non-cold level -> NOT re-injected
-    await wrapped.ask("s1", "hi again", { actor });
-    expect(spy.calls[1]?.prompt).toBe("hi again");
-
-    // Turn 3: drops score from 0 to -8 (into 反感), tag stripped from reply
-    const reply3 = await wrapped.ask("s1", "bad word", { actor });
-    expect(reply3).toBe("这话不太合适。");
+    // Turn 2: still baseline 普通 -> NOT injected; drops score from 0 to -8 (into 反感)
+    const reply2 = await wrapped.ask("s1", "bad word", { actor });
+    expect(spy.calls[1]?.prompt).toBe("bad word");
+    expect(reply2).toBe("这话不太合适。");
     expect(store.get({ channel: "dingtalk", userId: "u1" }).score).toBe(-8);
     expect(logs.some((l) => l.includes("0 -> -8"))).toBe(true);
 
-    // Turn 4: now in cold level (反感) -> injected
+    // Turn 3: now in cold level (反感) -> injected
     await wrapped.ask("s1", "continue", { actor });
+    expect(spy.calls[2]?.prompt).toContain("<favour>");
+    expect(spy.calls[2]?.prompt).toContain("反感");
+    expect(spy.calls[2]?.prompt).not.toContain("-8");
+
+    // Turn 4: still cold -> injected every turn; recovers to -5 (back to 普通)
+    await wrapped.ask("s1", "sorry", { actor });
     expect(spy.calls[3]?.prompt).toContain("<favour>");
     expect(spy.calls[3]?.prompt).toContain("反感");
-    expect(spy.calls[3]?.prompt).not.toContain("-8");
+    expect(store.get({ channel: "dingtalk", userId: "u1" }).score).toBe(-5);
 
-    // Turn 5: still cold -> injected every turn
+    // Turn 5: transitioned from 反感 back to 普通 -> injected ONCE to signal recovery
     await wrapped.ask("s1", "still here", { actor });
     expect(spy.calls[4]?.prompt).toContain("<favour>");
-    expect(spy.calls[4]?.prompt).toContain("反感");
+    expect(spy.calls[4]?.prompt).toContain("普通");
+
+    // Turn 6: unchanged non-cold 普通 -> NOT re-injected
+    await wrapped.ask("s1", "normal again", { actor });
+    expect(spy.calls[5]?.prompt).toBe("normal again");
   });
 
   test("returns empty string on [skip_reply] while still persisting [favour:...]", async () => {
@@ -81,21 +88,27 @@ describe("FavourMiddleware", () => {
     expect(store.get({ channel: "qq", userId: "u2" }).score).toBe(-9);
   });
 
-  test("clears dedup cache on /new and /reset", async () => {
+  test("injects non-baseline 友好 on first turn and re-injects after /reset", async () => {
     store = new FavourStore({ dbPath: ":memory:" });
+    store.setManual({ channel: "dingtalk", userId: "u3" }, { score: 40, reason: "preset" });
     const middleware = new FavourMiddleware({ store, logger: { log: () => {} } });
-    const spy = createSpyAgent(["hi", "reset done", "hi again"]);
+    const spy = createSpyAgent(["hi", "again", "reset done", "hi again"]);
     const wrapped = middleware.wrap(spy.agent);
     const actor = { channel: "dingtalk" as const, isGroup: false, userId: "u3" };
 
     await wrapped.ask("s1", "first", { actor });
     expect(spy.calls[0]?.prompt).toContain("<favour>");
+    expect(spy.calls[0]?.prompt).toContain("友好");
+
+    await wrapped.ask("s1", "second", { actor });
+    expect(spy.calls[1]?.prompt).toBe("second");
 
     await wrapped.ask("s1", "/reset", { actor });
-    expect(spy.calls[1]?.prompt).toBe("/reset");
+    expect(spy.calls[2]?.prompt).toBe("/reset");
 
     await wrapped.ask("s1", "after reset", { actor });
-    expect(spy.calls[2]?.prompt).toContain("<favour>");
+    expect(spy.calls[3]?.prompt).toContain("<favour>");
+    expect(spy.calls[3]?.prompt).toContain("友好");
   });
 
   test("passes through ephemeral, bare, /cancel, and actorless calls untouched", async () => {

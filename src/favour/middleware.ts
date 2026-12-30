@@ -65,8 +65,17 @@ export class FavourMiddleware {
         const record = this.store.ensure(key, actor.userName);
         const level = levelOf(record.score, this.store.options.levels);
         const levelSig = `${level.min}:${level.max}`;
+        const isBaseline =
+          !level.cold &&
+          this.store.options.initial >= level.min &&
+          this.store.options.initial <= level.max;
         const cacheKey = `${sessionId}::${key.channel}::${key.userId}`;
-        const shouldInject = level.cold || this.sentLevels.get(cacheKey) !== levelSig;
+        const prevSig = this.sentLevels.get(cacheKey);
+        const shouldInject = level.cold
+          ? true
+          : prevSig === undefined
+            ? !isBaseline
+            : prevSig !== levelSig;
 
         const effectivePrompt = shouldInject ? `${renderFavourContext(level)}\n\n${prompt}` : prompt;
         const rawReply = await agent.ask(sessionId, effectivePrompt, { ...options, turnId });
