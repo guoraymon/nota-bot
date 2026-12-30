@@ -3,7 +3,7 @@ import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "n
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { isAbortError, TaskExecutionError, type AgentRunMetrics } from "./agent-bridge";
-import { ClaudeBridge, deriveBuiltinTools, parseClaudeJsonOutput } from "./claude-bridge";
+import { ClaudeBridge, deriveBuiltinTools, deriveDenyTools, parseClaudeJsonOutput } from "./claude-bridge";
 
 const tempDirs: string[] = [];
 
@@ -358,6 +358,90 @@ describe("ClaudeBridge lean startup flags", () => {
 
     const bareArgs = JSON.parse(await bridge.ask("s-bud-bare", "judge", { bare: true })) as string[];
     expect(bareArgs).not.toContain("--max-budget-usd");
+  });
+
+  it("derives deny tools by excluding explicitly allowed builtin bases", () => {
+    expect(deriveDenyTools(["Read", "Grep", "Glob", "Bash(git log:*)"])).toEqual([
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "WebFetch",
+      "WebSearch",
+    ]);
+    expect(deriveDenyTools(["WebSearch", "WebFetch"])).toEqual([
+      "Bash",
+      "Edit",
+      "Write",
+      "NotebookEdit",
+    ]);
+    expect(deriveDenyTools(["WebSearch"])).toEqual([
+      "Bash",
+      "Edit",
+      "Write",
+      "NotebookEdit",
+      "WebFetch",
+    ]);
+  });
+
+  it("allows WebSearch/WebFetch without weakening other denies when explicitly opted in", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-web-args",
+      `process.stdout.write(JSON.stringify(process.argv.slice(2)));\n`
+    );
+    const bridge = new ClaudeBridge({
+      bin: fakeBin,
+      cwd: dir,
+      timeoutMs: 10_000,
+      allowedTools: ["WebSearch", "WebFetch"],
+    });
+
+    const settingsFile = readdirSync(join(dir, ".claude")).find(
+      (f) => f.startsWith("settings-") && f.endsWith(".json")
+    );
+    expect(settingsFile).toBeDefined();
+    const settings = JSON.parse(readFileSync(join(dir, ".claude", settingsFile!), "utf8")) as {
+      permissions: { deny: string[] };
+    };
+    expect(settings.permissions.deny).not.toContain("WebSearch");
+    expect(settings.permissions.deny).not.toContain("WebFetch");
+    expect(settings.permissions.deny).toContain("Bash");
+    expect(settings.permissions.deny).toContain("Edit");
+    expect(settings.permissions.deny).toContain("Write");
+    expect(settings.permissions.deny).toContain("NotebookEdit");
+
+    const defaultArgs = JSON.parse(await bridge.ask("s-web-default", "search")) as string[];
+    expect(defaultArgs[defaultArgs.indexOf("--tools") + 1]).toBe("WebSearch,WebFetch");
+    expect(defaultArgs[defaultArgs.indexOf("--allowedTools") + 1]).toBe("WebSearch,WebFetch");
+    expect(defaultArgs[defaultArgs.indexOf("--disallowedTools") + 1]).toBe(
+      "Bash,Edit,Write,NotebookEdit"
+    );
+
+    const searchOnlyDir = makeTempDir();
+    const searchOnlyBin = await writeFakeClaude(
+      searchOnlyDir,
+      "fake-web-search-only",
+      `process.stdout.write(JSON.stringify(process.argv.slice(2)));\n`
+    );
+    const searchOnlyBridge = new ClaudeBridge({
+      bin: searchOnlyBin,
+      cwd: searchOnlyDir,
+      timeoutMs: 10_000,
+      allowedTools: ["WebSearch", "WebFetch"],
+    });
+    const overrideArgs = JSON.parse(
+      await searchOnlyBridge.ask("s-web-search", "search", {
+        allowedTools: ["WebSearch"],
+        ephemeral: true,
+      })
+    ) as string[];
+    expect(overrideArgs[overrideArgs.indexOf("--tools") + 1]).toBe("WebSearch");
+    expect(overrideArgs[overrideArgs.indexOf("--allowedTools") + 1]).toBe("WebSearch");
+    expect(overrideArgs[overrideArgs.indexOf("--disallowedTools") + 1]).toBe(
+      "Bash,Edit,Write,NotebookEdit,WebFetch"
+    );
+    expect(readdirSync(join(searchOnlyDir, ".claude"))).not.toContain("sessions.json");
   });
 });
 

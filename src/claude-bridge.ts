@@ -147,6 +147,11 @@ export function deriveBuiltinTools(allowedTools: readonly string[]): string[] {
   return result;
 }
 
+export function deriveDenyTools(allowedTools: readonly string[]): string[] {
+  const allowedBases = new Set(deriveBuiltinTools(allowedTools));
+  return DEFAULT_DENY_TOOLS.filter((tool) => !allowedBases.has(tool));
+}
+
 export class ClaudeBridge implements AgentBridge {
   private readonly bin: string;
   private readonly cwd: string;
@@ -231,10 +236,7 @@ export class ClaudeBridge implements AgentBridge {
       `Read(${pattern})`,
       `Grep(${pattern})`,
     ]);
-    const hasScopedBash = this.allowedTools.some((tool) => tool.startsWith("Bash("));
-    const denyTools = hasScopedBash
-      ? DEFAULT_DENY_TOOLS.filter((tool) => tool !== "Bash")
-      : [...DEFAULT_DENY_TOOLS];
+    const denyTools = deriveDenyTools(this.allowedTools);
     const settings = {
       permissions: {
         deny: [...denyTools, ...readToolRules],
@@ -411,8 +413,9 @@ export class ClaudeBridge implements AgentBridge {
       const allowsBash = effectiveTools.some(
         (tool) => tool === "Bash" || tool.startsWith("Bash(")
       );
-      if (!allowsBash) {
-        args.push("--disallowedTools", DEFAULT_DENY_TOOLS.join(","));
+      const denyTools = deriveDenyTools(effectiveTools);
+      if (!allowsBash && denyTools.length > 0) {
+        args.push("--disallowedTools", denyTools.join(","));
       }
     } else {
       args.push(
