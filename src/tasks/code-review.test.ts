@@ -4,10 +4,12 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import type { AgentBridge } from "../agent-bridge";
 import type { ScheduledJob, ScheduledRun, TaskExecutionContext } from "../scheduler/types";
+import { CnWorkdayCalendar } from "../scheduler/workday-calendar";
 import {
   buildCodeReviewPrompt,
   createCodeReviewHandler,
   createCodeReviewTool,
+  getWorkdayLookbackWindow,
   prepareCodeReviewData,
   validateCodeReviewConfig,
 } from "./code-review";
@@ -374,6 +376,131 @@ describe("code_review task handler", () => {
       }
       expect(messages).toHaveLength(2);
       expect(messages[1]).toContain("未发现严重问题");
+    } finally {
+      repos.cleanup();
+    }
+  }, 15_000);
+
+  test("getWorkdayLookbackWindow spans previous statutory workday through yesterday", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "nota-bot-cr-wd-"));
+    try {
+      const calendar = new CnWorkdayCalendar({
+        cacheDir: dir,
+        logger: { log: () => {}, warn: () => {} },
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({
+              year: 2026,
+              days: [
+                { name: "元旦", date: "2026-01-01", isOffDay: true },
+                { name: "元旦", date: "2026-01-02", isOffDay: true },
+                { name: "元旦", date: "2026-01-03", isOffDay: true },
+                { name: "元旦", date: "2026-01-04", isOffDay: false },
+              ],
+            }),
+            { status: 200 }
+          ),
+      });
+      await calendar.ensureYear(2026);
+
+      // Normal weekday: Tue 2026-12-29 -> single day 2026-12-28
+      const tue = getWorkdayLookbackWindow(
+        Date.parse("2026-12-29T09:30:00+08:00"),
+        "Asia/Shanghai",
+        calendar
+      );
+      expect(tue.label).toBe("2026-12-28");
+
+      // Monday after weekend: Mon 2026-12-28 -> 2026-12-25..2026-12-27
+      const mon = getWorkdayLookbackWindow(
+        Date.parse("2026-12-28T09:30:00+08:00"),
+        "Asia/Shanghai",
+        calendar
+      );
+      expect(mon.label).toBe("2026-12-25..2026-12-27");
+
+      // Makeup Sunday 2026-01-04 after Jan 1-3 holiday -> 2025-12-31..2026-01-03
+      const makeupSun = getWorkdayLookbackWindow(
+        Date.parse("2026-01-04T09:30:00+08:00"),
+        "Asia/Shanghai",
+        calendar
+      );
+      expect(makeupSun.label).toBe("2025-12-31..2026-01-03");
+
+      // Monday 2026-01-05 after makeup Sunday -> single day 2026-01-04
+      const monAfterMakeup = getWorkdayLookbackWindow(
+        Date.parse("2026-01-05T09:30:00+08:00"),
+        "Asia/Shanghai",
+        calendar
+      );
+      expect(monAfterMakeup.label).toBe("2026-01-04");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("rangeMode yesterday with workdaysOnly captures Friday commits on Monday morning", async () => {
+    const repos = setupTempGitRepos();
+    try {
+      const cfg = validateCodeReviewConfig({
+        repoName: "demo-backend",
+        repoPath: repos.workDir,
+        branch: "main",
+        rangeMode: "yesterday",
+      });
+
+      // Create a commit dated Friday 2026-12-25 15:00 +08:00
+      writeFileSync(join(repos.pushDir, "fri.ts"), "export const fri = 1;\n", "utf8");
+      const addRes = Bun.spawnSync(["git", "add", "fri.ts"], { cwd: repos.pushDir });
+      if (addRes.exitCode !== 0) throw new Error("git add failed");
+      const commitRes = Bun.spawnSync(["git", "commit", "-m", "feat: friday work"], {
+        cwd: repos.pushDir,
+        env: {
+          ...process.env,
+          GIT_AUTHOR_DATE: "2026-12-25T15:00:00+08:00",
+          GIT_COMMITTER_DATE: "2026-12-25T15:00:00+08:00",
+        },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      if (commitRes.exitCode !== 0) throw new Error(commitRes.stderr.toString());
+      runGitSync(repos.pushDir, ["push", "origin", "main"]);
+
+      const mondayMorning = Date.parse("2026-12-28T09:30:00+08:00");
+      const mockAgent: AgentBridge = {
+        async ask() {
+          return "NO_CRITICAL_ISSUES";
+        },
+      };
+      const handler = createCodeReviewHandler({
+        agent: mockAgent,
+        clock: () => mondayMorning,
+        worktreeRoot: join(repos.root, "worktrees"),
+      });
+
+      // Without workdaysOnly -> only checks Sunday 2026-12-27 -> empty/silent.
+      const regularCtx = makeContext().ctx;
+      const regularRes = await handler.execute(cfg, regularCtx);
+      expect(regularRes.silent).toBe(true);
+      expect(regularRes.summary).toContain("无新增提交");
+
+      // With workdaysOnly -> spans 2026-12-25..2026-12-27 -> catches Friday commit.
+      const workdayCtx: TaskExecutionContext = {
+        ...regularCtx,
+        job: {
+          ...regularCtx.job,
+          schedule: {
+            type: "cron",
+            expr: "30 9 * * *",
+            timezone: "Asia/Shanghai",
+            workdaysOnly: true,
+          },
+        },
+      };
+      const workdayRes = await handler.execute(cfg, workdayCtx);
+      expect(workdayRes.silent).toBeUndefined();
+      expect(workdayRes.output).toContain("2026-12-25..2026-12-27");
+      expect(workdayRes.output).toContain("审查完成，未发现严重问题");
     } finally {
       repos.cleanup();
     }

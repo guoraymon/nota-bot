@@ -4,6 +4,12 @@ import { killProcessTree, type AgentBridge } from "../agent-bridge";
 import type { McpToolDefinition } from "../mcp/host-tool-server";
 import { DEFAULT_JOB_TIMEOUT_MS, DEFAULT_TIMEZONE } from "../scheduler/rules";
 import type { TaskExecutionContext, TaskExecutionResult, TaskHandler } from "../scheduler/types";
+import {
+  formatDateInTimeZone,
+  isStandardWeekday,
+  parseYearMonthDay,
+  type CnWorkdayCalendar,
+} from "../scheduler/workday-calendar";
 
 export interface CodeReviewTaskConfig {
   readonly repoName: string;
@@ -213,6 +219,50 @@ export function getYesterdayWindow(now: number, timeZone: string): {
   return getDateWindow(`${yParts.year}-${pad2(yParts.month)}-${pad2(yParts.day)}`, timeZone);
 }
 
+function previousStandardWeekday(dateStr: string): string {
+  const { year, month, day } = parseYearMonthDay(dateStr);
+  const cursor = new Date(Date.UTC(year, month - 1, day));
+  const pad2 = (n: number) => String(n).padStart(2, "0");
+  for (let i = 0; i < 14; i++) {
+    cursor.setUTCDate(cursor.getUTCDate() - 1);
+    const candidate = `${cursor.getUTCFullYear()}-${pad2(cursor.getUTCMonth() + 1)}-${pad2(cursor.getUTCDate())}`;
+    if (isStandardWeekday(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error(`No weekday found before ${dateStr}`);
+}
+
+/**
+ * Compute `[previousWorkday 00:00, today 00:00)` in the given IANA timezone as ISO UTC strings.
+ * When `previousWorkday` is yesterday, label is `YYYY-MM-DD`; across weekends/holidays it is `start..end`.
+ */
+export function getWorkdayLookbackWindow(
+  now: number,
+  timeZone: string,
+  workdayCalendar?: Pick<CnWorkdayCalendar, "previousWorkday">
+): {
+  sinceIso: string;
+  untilIso: string;
+  label: string;
+} {
+  const todayStr = formatDateInTimeZone(now, timeZone);
+  const yesterdayWin = getYesterdayWindow(now, timeZone);
+  const prevWorkdayStr = workdayCalendar
+    ? workdayCalendar.previousWorkday(todayStr)
+    : previousStandardWeekday(todayStr);
+  const startWin = getDateWindow(prevWorkdayStr, timeZone);
+  const todayWin = getDateWindow(todayStr, timeZone);
+  return {
+    sinceIso: startWin.sinceIso,
+    untilIso: todayWin.sinceIso,
+    label:
+      prevWorkdayStr === yesterdayWin.label
+        ? prevWorkdayStr
+        : `${prevWorkdayStr}..${yesterdayWin.label}`,
+  };
+}
+
 function parseCommitLog(output: string): CommitInfo[] {
   const commits: CommitInfo[] = [];
   for (const line of output.split(/\r?\n/)) {
@@ -276,6 +326,8 @@ export async function prepareCodeReviewData(
     skipFetch?: boolean;
     date?: string;
     range?: string;
+    workdaysOnly?: boolean;
+    workdayCalendar?: Pick<CnWorkdayCalendar, "previousWorkday">;
   }
 ): Promise<CodeReviewPreparedData | CodeReviewEmptyResult> {
   const ref = `${config.remote}/${config.branch}`;
@@ -296,6 +348,10 @@ export async function prepareCodeReviewData(
   const headSha = revRes.stdout.trim();
 
   const now = options.now ?? Date.now();
+  const resolveLookbackWindow = () =>
+    options.workdaysOnly
+      ? getWorkdayLookbackWindow(now, options.timeZone, options.workdayCalendar)
+      : getYesterdayWindow(now, options.timeZone);
   const explicitRange = options.range?.trim();
   const explicitDate = options.date?.trim();
   let diffRangeSpec: string | undefined;
@@ -337,12 +393,12 @@ export async function prepareCodeReviewData(
       logRangeArgs = [diffRangeSpec];
       rangeLabel = `${options.lastReviewedSha.slice(0, 8)}..${headSha.slice(0, 8)}`;
     } else {
-      const win = getYesterdayWindow(now, options.timeZone);
+      const win = resolveLookbackWindow();
       logRangeArgs = [ref, `--since=${win.sinceIso}`, `--until=${win.untilIso}`];
       rangeLabel = win.label;
     }
   } else {
-    const win = getYesterdayWindow(now, options.timeZone);
+    const win = resolveLookbackWindow();
     logRangeArgs = [ref, `--since=${win.sinceIso}`, `--until=${win.untilIso}`];
     rangeLabel = win.label;
   }
@@ -580,6 +636,7 @@ export interface CodeReviewHandlerOptions {
   readonly date?: string;
   readonly range?: string;
   readonly worktreeRoot?: string;
+  readonly workdayCalendar?: Pick<CnWorkdayCalendar, "previousWorkday">;
   readonly onPrepared?: (data: CodeReviewPreparedData) => void;
 }
 
@@ -596,6 +653,8 @@ export interface RunCodeReviewOptions {
   readonly date?: string;
   readonly range?: string;
   readonly worktreeRoot?: string;
+  readonly workdaysOnly?: boolean;
+  readonly workdayCalendar?: Pick<CnWorkdayCalendar, "previousWorkday">;
   readonly onPrepared?: (data: CodeReviewPreparedData) => void;
 }
 
@@ -615,6 +674,8 @@ export async function runCodeReview(
     skipFetch: options.skipFetch,
     date: options.date,
     range: options.range,
+    workdaysOnly: options.workdaysOnly,
+    workdayCalendar: options.workdayCalendar,
   });
 
   if ("empty" in prepared) {
@@ -685,6 +746,7 @@ export function createCodeReviewHandler(options: CodeReviewHandlerOptions): Task
     validateConfig: validateCodeReviewConfig,
     async execute(config: CodeReviewTaskConfig, ctx: TaskExecutionContext): Promise<TaskExecutionResult> {
       const timeZone = ctx.job.schedule.type === "cron" ? ctx.job.schedule.timezone : DEFAULT_TIMEZONE;
+      const workdaysOnly = ctx.job.schedule.type === "cron" && Boolean(ctx.job.schedule.workdaysOnly);
       const state = ctx.getState<CodeReviewState>();
       return await runCodeReview(config, {
         agent: options.agent,
@@ -699,6 +761,8 @@ export function createCodeReviewHandler(options: CodeReviewHandlerOptions): Task
         date: options.date,
         range: options.range,
         worktreeRoot: options.worktreeRoot,
+        workdaysOnly,
+        workdayCalendar: options.workdayCalendar,
         onPrepared: options.onPrepared,
       });
     },

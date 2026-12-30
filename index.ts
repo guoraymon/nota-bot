@@ -438,7 +438,9 @@ for (const [idx, channel] of enabledChannels.entries()) {
 }
 
 if (codeReviewClaude) {
-  scheduler.registerHandler(createCodeReviewHandler({ agent: codeReviewClaude }));
+  scheduler.registerHandler(
+    createCodeReviewHandler({ agent: codeReviewClaude, workdayCalendar })
+  );
 }
 
 if (config.schedules && config.schedules.length > 0) {
