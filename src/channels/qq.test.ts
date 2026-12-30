@@ -72,6 +72,19 @@ describe("QQ session and prompt helpers", () => {
     for (const cmd of ["/new", "/reset", "/cancel", "/stop"]) {
       expect(formatQQPrompt(cmd, true, "Alice", { wasMentioned: true, isOwner: true })).toBe(cmd);
     }
+    const now = new Date("2026-12-30T07:38:45.000Z");
+    expect(formatQQPrompt("hello", false, "Alice", { now, timeZone: "Asia/Shanghai" })).toBe(
+      "[2026-12-30 周三 15:38] hello"
+    );
+    expect(
+      formatQQPrompt("hello", false, "Alice", { isOwner: true, now, timeZone: "Asia/Shanghai" })
+    ).toBe("[2026-12-30 周三 15:38] [作者]: hello");
+    expect(
+      formatQQPrompt("hello", true, "Alice", { wasMentioned: true, now, timeZone: "Asia/Shanghai" })
+    ).toBe("[2026-12-30 周三 15:38] [群成员 Alice (@了你)]: hello");
+    expect(
+      formatQQPrompt("/new", true, "Alice", { wasMentioned: true, now, timeZone: "Asia/Shanghai" })
+    ).toBe("/new");
   });
 
   test("formatQQIdReply renders group and c2c identifiers", () => {

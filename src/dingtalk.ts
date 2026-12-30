@@ -22,6 +22,7 @@ import { MessageBatcher } from "./message-batcher";
 import { computeTypingDelayMs } from "./reply-segment";
 import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
+import { formatTimestampPrefix } from "./time";
 
 export {
   extractDingTalkInput,
@@ -33,19 +34,27 @@ export {
 
 export function formatDingTalkPrompt(
   rawContent: string,
-  options: { isGroup: boolean; senderName: string; groupName?: string; isOwner?: boolean }
+  options: {
+    isGroup: boolean;
+    senderName: string;
+    groupName?: string;
+    isOwner?: boolean;
+    now?: Date;
+    timeZone?: string;
+  }
 ): string {
   if (PASSTHROUGH_COMMANDS.has(rawContent)) {
     return rawContent;
   }
+  const timePrefix = options.now ? `${formatTimestampPrefix(options.now, options.timeZone)} ` : "";
   const ownerTag = options.isOwner ? " [作者]" : "";
   if (!options.isGroup) {
-    return options.isOwner ? `[作者]: ${rawContent}` : rawContent;
+    return options.isOwner ? `${timePrefix}[作者]: ${rawContent}` : `${timePrefix}${rawContent}`;
   }
   const groupName = options.groupName?.trim();
   return groupName
-    ? `[群聊 ${groupName}] [群成员 ${options.senderName}]${ownerTag}: ${rawContent}`
-    : `[群成员 ${options.senderName}]${ownerTag}: ${rawContent}`;
+    ? `${timePrefix}[群聊 ${groupName}] [群成员 ${options.senderName}]${ownerTag}: ${rawContent}`
+    : `${timePrefix}[群成员 ${options.senderName}]${ownerTag}: ${rawContent}`;
 }
 
 export interface DingTalkBotOptions {
@@ -346,6 +355,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       senderName: meta.senderName,
       groupName: meta.groupName,
       isOwner: meta.isOwner,
+      now: new Date(),
     });
     console.log(
       `${meta.logScope} ${meta.senderName}: ${rawContent}${

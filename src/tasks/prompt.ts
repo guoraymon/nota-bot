@@ -5,6 +5,7 @@ import { isSuspiciousMemoryContent } from "../memory/rules";
 import { inferMemoryContext } from "../memory/tools";
 import type { SafetyGuard } from "../safety";
 import type { TaskExecutionContext, TaskExecutionResult, TaskHandler } from "../scheduler/types";
+import { formatCurrentTimeLine } from "../time";
 
 export interface PromptTaskConfig {
   readonly prompt: string;
@@ -61,6 +62,7 @@ export function createPromptTaskHandler(
         "[系统通知：这是一次无人值守的定时任务执行，本次回复将直接推送给用户，不要说“正在处理”等过程性话语。如果判断本次无需打扰用户，请调用 `mark_run_silent` 工具。]",
         "",
         `[任务名称] ${ctx.job.name}`,
+        formatCurrentTimeLine(),
         "",
         "[任务指令]",
         config.prompt,

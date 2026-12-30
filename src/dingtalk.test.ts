@@ -341,6 +341,45 @@ describe("formatDingTalkPrompt", () => {
       })
     ).toBe("[作者]: 私聊消息");
   });
+
+  test("prepends local timestamp prefix when now is passed while leaving commands clean", () => {
+    const now = new Date("2026-12-30T07:38:45.000Z");
+    expect(
+      formatDingTalkPrompt("明天提醒我", {
+        isGroup: false,
+        senderName: "张三",
+        now,
+        timeZone: "Asia/Shanghai",
+      })
+    ).toBe("[2026-12-30 周三 15:38] 明天提醒我");
+    expect(
+      formatDingTalkPrompt("明天提醒我", {
+        isGroup: false,
+        senderName: "张三",
+        isOwner: true,
+        now,
+        timeZone: "Asia/Shanghai",
+      })
+    ).toBe("[2026-12-30 周三 15:38] [作者]: 明天提醒我");
+    expect(
+      formatDingTalkPrompt("查一下", {
+        isGroup: true,
+        senderName: "张三",
+        groupName: "项目研发群",
+        now,
+        timeZone: "Asia/Shanghai",
+      })
+    ).toBe("[2026-12-30 周三 15:38] [群聊 项目研发群] [群成员 张三]: 查一下");
+    expect(
+      formatDingTalkPrompt("/new", {
+        isGroup: true,
+        senderName: "张三",
+        groupName: "项目研发群",
+        now,
+        timeZone: "Asia/Shanghai",
+      })
+    ).toBe("/new");
+  });
 });
 
 describe("resolveDingTalkRawContent", () => {

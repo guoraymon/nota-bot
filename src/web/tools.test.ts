@@ -229,13 +229,16 @@ describe("ClaudeWebProvider", () => {
     expect(recorded).toHaveLength(3);
     expect(recorded[0]!.sessionId).toBe("web-search");
     expect(recorded[0]!.options).toEqual({ ephemeral: true, allowedTools: ["WebSearch"] });
+    expect(recorded[0]!.prompt).toContain("[当前时间:");
     expect(recorded[1]!.sessionId).toBe("web-fetch");
     expect(recorded[1]!.options).toEqual({ ephemeral: true, allowedTools: ["WebFetch"] });
+    expect(recorded[1]!.prompt).toContain("[当前时间:");
 
     expect(recorded[2]!.sessionId).toBe("web-research");
     expect(recorded[2]!.options?.ephemeral).toBe(true);
     expect(recorded[2]!.options?.allowedTools).toEqual(["WebSearch", "WebFetch"]);
     expect(recorded[2]!.options?.signal).toBe(ac.signal);
+    expect(recorded[2]!.prompt).toContain("[当前时间:");
     expect(recorded[2]!.prompt).toContain("verify claim");
     expect(recorded[2]!.prompt).toContain("https://example.com/a");
   });

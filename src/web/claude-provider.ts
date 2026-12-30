@@ -1,5 +1,6 @@
 import type { AgentBridge } from "../agent-bridge";
 import { ClaudeBridge } from "../claude-bridge";
+import { formatCurrentTimeLine } from "../time";
 import type { WebFetchParams, WebProvider, WebResearchParams, WebSearchParams } from "./types";
 
 export const CLAUDE_WEB_SYSTEM_PROMPT = [
@@ -43,6 +44,7 @@ export class ClaudeWebProvider implements WebProvider {
 
   async search({ query, focus }: WebSearchParams): Promise<string> {
     const lines = [
+      formatCurrentTimeLine(),
       `请调用 WebSearch 工具搜索：${query}`,
       focus ? `重点关注：${focus}` : undefined,
       "请在 300～800 字内简洁整理最相关的结果要点、日期（如有）以及来源标题与 URL。",
@@ -56,6 +58,7 @@ export class ClaudeWebProvider implements WebProvider {
 
   async fetch({ url, focus, maxChars }: WebFetchParams): Promise<string> {
     const lines = [
+      formatCurrentTimeLine(),
       `请调用 WebFetch 工具读取网页：${url}`,
       focus ? `重点提取：${focus}` : "请提取页面标题与核心正文要点。",
       maxChars ? `输出请尽量控制在 ${maxChars} 字以内。` : undefined,
@@ -70,6 +73,7 @@ export class ClaudeWebProvider implements WebProvider {
 
   async research({ question, urls, signal, onRunMetrics }: WebResearchParams): Promise<string> {
     const lines = [
+      formatCurrentTimeLine(),
       `请联网搜索并核实以下问题：${question}`,
       urls && urls.length > 0
         ? `优先核查以下用户提供的链接：\n${urls.map((u) => `- ${u}`).join("\n")}`

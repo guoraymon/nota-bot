@@ -25,6 +25,7 @@ import { MessageBatcher } from "../message-batcher";
 import { computeTypingDelayMs, segmentChatReply } from "../reply-segment";
 import type { DeliveryTarget } from "../scheduler/types";
 import type { StickerLibrary } from "../stickers";
+import { formatTimestampPrefix } from "../time";
 import { GroupContextBuffer } from "./qq-group-context";
 import { GroupTurnScheduler } from "./qq-group-scheduler";
 import { GroupConversationGate } from "./qq-interjector";
@@ -154,22 +155,29 @@ export function formatQQPrompt(
   content: string,
   isGroup: boolean,
   senderName: string,
-  options?: { wasMentioned?: boolean; isReplyToBot?: boolean; isOwner?: boolean }
+  options?: {
+    wasMentioned?: boolean;
+    isReplyToBot?: boolean;
+    isOwner?: boolean;
+    now?: Date;
+    timeZone?: string;
+  }
 ): string {
   if (QQ_PASSTHROUGH_COMMANDS.has(content)) {
     return content;
   }
+  const timePrefix = options?.now ? `${formatTimestampPrefix(options.now, options.timeZone)} ` : "";
   if (!isGroup) {
-    return options?.isOwner ? `[作者]: ${content}` : content;
+    return options?.isOwner ? `${timePrefix}[作者]: ${content}` : `${timePrefix}${content}`;
   }
   const ownerTag = options?.isOwner ? " [作者]" : "";
   if (options?.wasMentioned) {
-    return `[群成员 ${senderName} (@了你)]${ownerTag}: ${content}`;
+    return `${timePrefix}[群成员 ${senderName} (@了你)]${ownerTag}: ${content}`;
   }
   if (options?.isReplyToBot) {
-    return `[群成员 ${senderName} (回复了你)]${ownerTag}: ${content}`;
+    return `${timePrefix}[群成员 ${senderName} (回复了你)]${ownerTag}: ${content}`;
   }
-  return `[群成员 ${senderName}]${ownerTag}: ${content}`;
+  return `${timePrefix}[群成员 ${senderName}]${ownerTag}: ${content}`;
 }
 
 export function formatQQIdReply(params: {
@@ -699,6 +707,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       wasMentioned: meta.wasMentioned,
       isReplyToBot: meta.isReplyToBot,
       isOwner,
+      now: new Date(),
     });
     const unread =
       meta.isGroup && !isCommand
