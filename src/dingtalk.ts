@@ -33,15 +33,19 @@ export {
 
 export function formatDingTalkPrompt(
   rawContent: string,
-  options: { isGroup: boolean; senderName: string; groupName?: string }
+  options: { isGroup: boolean; senderName: string; groupName?: string; isOwner?: boolean }
 ): string {
-  if (!options.isGroup || PASSTHROUGH_COMMANDS.has(rawContent)) {
+  if (PASSTHROUGH_COMMANDS.has(rawContent)) {
     return rawContent;
+  }
+  const ownerTag = options.isOwner ? " [作者]" : "";
+  if (!options.isGroup) {
+    return options.isOwner ? `[作者]: ${rawContent}` : rawContent;
   }
   const groupName = options.groupName?.trim();
   return groupName
-    ? `[群聊 ${groupName}] [群成员 ${options.senderName}]: ${rawContent}`
-    : `[群成员 ${options.senderName}]: ${rawContent}`;
+    ? `[群聊 ${groupName}] [群成员 ${options.senderName}]${ownerTag}: ${rawContent}`
+    : `[群成员 ${options.senderName}]${ownerTag}: ${rawContent}`;
 }
 
 export interface DingTalkBotOptions {
@@ -341,6 +345,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       isGroup: meta.isGroup,
       senderName: meta.senderName,
       groupName: meta.groupName,
+      isOwner: meta.isOwner,
     });
     console.log(
       `${meta.logScope} ${meta.senderName}: ${rawContent}${

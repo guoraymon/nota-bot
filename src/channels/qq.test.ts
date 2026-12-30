@@ -62,8 +62,15 @@ describe("QQ session and prompt helpers", () => {
     expect(
       formatQQPrompt("hello", true, "Alice", { wasMentioned: true, isReplyToBot: true })
     ).toBe("[群成员 Alice (@了你)]: hello");
+    expect(formatQQPrompt("hello", false, "Alice", { isOwner: true })).toBe("[作者]: hello");
+    expect(
+      formatQQPrompt("hello", true, "Alice", { wasMentioned: true, isOwner: true })
+    ).toBe("[群成员 Alice (@了你)] [作者]: hello");
+    expect(formatQQPrompt("hello", true, "Alice", { isOwner: true })).toBe(
+      "[群成员 Alice] [作者]: hello"
+    );
     for (const cmd of ["/new", "/reset", "/cancel", "/stop"]) {
-      expect(formatQQPrompt(cmd, true, "Alice", { wasMentioned: true })).toBe(cmd);
+      expect(formatQQPrompt(cmd, true, "Alice", { wasMentioned: true, isOwner: true })).toBe(cmd);
     }
   });
 

@@ -154,18 +154,22 @@ export function formatQQPrompt(
   content: string,
   isGroup: boolean,
   senderName: string,
-  options?: { wasMentioned?: boolean; isReplyToBot?: boolean }
+  options?: { wasMentioned?: boolean; isReplyToBot?: boolean; isOwner?: boolean }
 ): string {
-  if (isGroup && !QQ_PASSTHROUGH_COMMANDS.has(content)) {
-    if (options?.wasMentioned) {
-      return `[群成员 ${senderName} (@了你)]: ${content}`;
-    }
-    if (options?.isReplyToBot) {
-      return `[群成员 ${senderName} (回复了你)]: ${content}`;
-    }
-    return `[群成员 ${senderName}]: ${content}`;
+  if (QQ_PASSTHROUGH_COMMANDS.has(content)) {
+    return content;
   }
-  return content;
+  if (!isGroup) {
+    return options?.isOwner ? `[作者]: ${content}` : content;
+  }
+  const ownerTag = options?.isOwner ? " [作者]" : "";
+  if (options?.wasMentioned) {
+    return `[群成员 ${senderName} (@了你)]${ownerTag}: ${content}`;
+  }
+  if (options?.isReplyToBot) {
+    return `[群成员 ${senderName} (回复了你)]${ownerTag}: ${content}`;
+  }
+  return `[群成员 ${senderName}]${ownerTag}: ${content}`;
 }
 
 export function formatQQIdReply(params: {
@@ -690,9 +694,11 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
   ) => {
     const isCommand = QQ_PASSTHROUGH_COMMANDS.has(rawContent);
     const releaseBusy = meta.isGroup ? groupScheduler.markBusy(meta.sessionId) : undefined;
+    const isOwner = ownerSet.has(meta.authorId);
     const basePrompt = formatQQPrompt(rawContent, meta.isGroup, meta.senderName, {
       wasMentioned: meta.wasMentioned,
       isReplyToBot: meta.isReplyToBot,
+      isOwner,
     });
     const unread =
       meta.isGroup && !isCommand
@@ -737,7 +743,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       isGroup: meta.isGroup,
       userId: meta.authorId,
       userName: meta.senderName,
-      isOwner: ownerSet.has(meta.authorId),
+      isOwner,
       deliveryTarget,
     };
 

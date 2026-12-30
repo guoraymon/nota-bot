@@ -318,9 +318,28 @@ describe("formatDingTalkPrompt", () => {
           isGroup: true,
           senderName: "张三",
           groupName: "项目研发群",
+          isOwner: true,
         })
       ).toBe(cmd);
     }
+  });
+
+  test("marks owner messages with [作者] tag while leaving commands clean", () => {
+    expect(
+      formatDingTalkPrompt("帮我查一下配置", {
+        isGroup: true,
+        senderName: "张三",
+        groupName: "项目研发群",
+        isOwner: true,
+      })
+    ).toBe("[群聊 项目研发群] [群成员 张三] [作者]: 帮我查一下配置");
+    expect(
+      formatDingTalkPrompt("私聊消息", {
+        isGroup: false,
+        senderName: "张三",
+        isOwner: true,
+      })
+    ).toBe("[作者]: 私聊消息");
   });
 });
 
