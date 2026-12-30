@@ -136,4 +136,65 @@ describe("PiBridge vision cache key", () => {
     expect(secondReply).toContain("fresh summary 1");
     expect(readFileSync(countPath, "utf8")).toBe("1");
   });
+
+  it("appends storyboard instructions for animated images with a distinct cache key and annotates mixed batches", async () => {
+    const dir = makeTempDir();
+    const staticPath = join(dir, "static.png");
+    const sbPath = join(dir, "anim-storyboard-3x2-6f.png");
+    const sharedBytes = Buffer.from("same-bytes-different-kind");
+    writeFileSync(staticPath, sharedBytes);
+    writeFileSync(sbPath, sharedBytes);
+
+    const logPath = join(dir, "vision-stdin.jsonl");
+    const fakeScript = join(dir, "fake-pi-sb.ts");
+    await Bun.write(
+      fakeScript,
+      [
+        `import { appendFileSync } from "node:fs";`,
+        `const args = process.argv.slice(2);`,
+        `const stdinText = await new Response(Bun.stdin.stream()).text();`,
+        `if (args.includes("--no-session")) {`,
+        `  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ stdin: stdinText }) + "\\n");`,
+        `  process.stdout.write("summary:" + stdinText.length);`,
+        `} else {`,
+        `  process.stdout.write(stdinText);`,
+        `}`,
+      ].join("\n") + "\n"
+    );
+
+    let bin = process.execPath;
+    if (process.platform === "win32") {
+      const fakeBin = join(dir, "fake-pi-sb.cmd");
+      await Bun.write(fakeBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`);
+      bin = fakeBin;
+    } else {
+      const fakeBin = join(dir, "fake-pi-sb.sh");
+      await Bun.write(fakeBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`);
+      Bun.spawnSync(["chmod", "+x", fakeBin]);
+      bin = fakeBin;
+    }
+
+    const bridge = new PiBridge({ bin, cwd: dir, timeoutMs: 10_000 });
+
+    // 1. Static image vs storyboard image with identical bytes produce distinct cache entries
+    await bridge.ask("s-sb", "static", { images: [staticPath] });
+    await bridge.ask("s-sb", "sb", { images: [sbPath] });
+    // Repeat storyboard call hits cache
+    await bridge.ask("s-sb", "sb again", { images: [sbPath] });
+
+    // 2. Mixed batch annotates the 1-based index of the storyboard image
+    await bridge.ask("s-sb", "mixed", { images: [staticPath, sbPath] });
+
+    const calls = readFileSync(logPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => (JSON.parse(line) as { stdin: string }).stdin);
+
+    expect(calls).toHaveLength(3);
+    expect(calls[0]).not.toContain("分镜图");
+    expect(calls[1]).toContain("3列×2行，共 6 帧");
+    expect(calls[1]).toContain("从左到右、从上到下");
+    expect(calls[2]).toContain("第 2 张：3列×2行，共 6 帧");
+    expect(calls[2]).toContain("其余为静态图片");
+  });
 });

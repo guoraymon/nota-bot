@@ -10,6 +10,7 @@ import {
   type TaskFailureKind,
 } from "./agent-bridge";
 import { MEDIA_DIR } from "./dingtalk-api";
+import { formatStoryboardTag, parseStoryboardInfo } from "./image-normalize";
 import type { HostToolServer, McpToolDefinition } from "./mcp/host-tool-server";
 
 interface SessionTaskState {
@@ -202,7 +203,9 @@ function stageTaskImages(
     }
     const rawExt = extname(src);
     const ext = /^\.[a-zA-Z0-9]{1,8}$/.test(rawExt) ? rawExt : ".img";
-    const dest = join(mediaDir, `task-${taskId}-${runTag}-${idx}${ext}`);
+    const storyboardInfo = parseStoryboardInfo(src);
+    const storyboardTag = storyboardInfo ? formatStoryboardTag(storyboardInfo) : "";
+    const dest = join(mediaDir, `task-${taskId}-${runTag}-${idx}${storyboardTag}${ext}`);
     try {
       copyFileSync(src, dest);
       staged.push(dest);

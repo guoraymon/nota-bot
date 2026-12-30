@@ -301,6 +301,33 @@ describe("createTaskAgentController", () => {
     expect(records[0]?.imageCount).toBe(1);
   });
 
+  it("preserves storyboard suffix when staging animated images", async () => {
+    const logDir = makeTempDir();
+    const srcDir = makeTempDir();
+    const mediaDir = makeTempDir();
+    const srcImage = join(srcDir, "abc-storyboard-3x3-9f.png");
+    writeFileSync(srcImage, Buffer.from("fake-sb-png"));
+
+    let receivedImages: string[] | undefined;
+    const stubAgent: AgentBridge = {
+      ask: (_taskId, _prompt, opts) => {
+        receivedImages = opts?.images;
+        return Promise.resolve("ok");
+      },
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir, mediaDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+
+    await askTool.handler(
+      { question: "inspect animated gif" },
+      { turnId: "t-sb", scope: "chat", sessionId: "qq-group-sb", images: [srcImage] }
+    );
+
+    expect(receivedImages).toHaveLength(1);
+    expect(receivedImages![0]!.endsWith("-storyboard-3x3-9f.png")).toBe(true);
+    await waitFor(() => !existsSync(receivedImages![0]!));
+  });
+
   it("cleans up staged images when a task is cancelled or fails", async () => {
     const logDir = makeTempDir();
     const srcDir = makeTempDir();

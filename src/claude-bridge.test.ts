@@ -237,6 +237,28 @@ describe("ClaudeBridge TaskExecutionError classification", () => {
     expect(parsed.stdin).toContain("如与当前排查有关请使用 Read 工具查看原图细节后再回答（若包含无关表情包请忽略）");
     expect(parsed.stdin).toContain(resolve(imgPath));
   });
+
+  it("annotates storyboard images with layout and frame order while keeping static paths plain", async () => {
+    const dir = makeTempDir();
+    const imgDir = makeTempDir();
+    const staticPath = join(imgDir, "ui.png");
+    const sbPath = join(imgDir, "repro-storyboard-2x4-8f.png");
+    writeFileSync(staticPath, "png-bytes");
+    writeFileSync(sbPath, "sb-bytes");
+
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-sb-images",
+      `const stdinText = await new Response(Bun.stdin.stream()).text();\nprocess.stdout.write(stdinText);\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    const out = await bridge.ask("s-sb-img", "check repro", { images: [staticPath, sbPath] });
+    expect(out).toContain(`- ${resolve(staticPath)}\n`);
+    expect(out).toContain(
+      `- ${resolve(sbPath)}（动图分镜图：2列×4行共 8 帧，按从左到右、从上到下为时间顺序）`
+    );
+  });
 });
 
 describe("ClaudeBridge lean startup flags", () => {

@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { killProcessTree, TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
+import { parseStoryboardInfo } from "./image-normalize";
 import type { SafetyGuard } from "./safety";
 
 export interface PiMcpServerConfig {
@@ -41,6 +42,35 @@ const VISION_PROMPT_HASH = createHash("sha256")
   .update(DEFAULT_VISION_PROMPT)
   .digest("hex")
   .slice(0, 12);
+
+function buildVisionPrompt(images: string[]): { prompt: string; promptHash: string } {
+  const storyboards = images
+    .map((imgPath, idx) => ({ idx, info: parseStoryboardInfo(imgPath) }))
+    .filter((entry): entry is { idx: number; info: NonNullable<typeof entry.info> } => Boolean(entry.info));
+
+  if (storyboards.length === 0) {
+    return { prompt: DEFAULT_VISION_PROMPT, promptHash: VISION_PROMPT_HASH };
+  }
+
+  let extra: string;
+  if (images.length === 1) {
+    const { info } = storyboards[0]!;
+    extra = `注意：这是一张由动图按时间均匀抽帧拼成的分镜图（${info.cols}列×${info.rows}行，共 ${info.frames} 帧，按从左到右、从上到下为时间顺序）。请重点描述画面随时间的发展过程、动作/表情变化以及文字或界面的前后变化。`;
+  } else {
+    const lines = storyboards.map(
+      ({ idx, info }) => `- 第 ${idx + 1} 张：${info.cols}列×${info.rows}行，共 ${info.frames} 帧`
+    );
+    extra = [
+      "注意：以下图片为动图按时间均匀抽帧拼成的分镜图（每张均按从左到右、从上到下为时间顺序），其余为静态图片：",
+      ...lines,
+      "描述分镜图时请重点说明画面随时间的发展过程、动作/表情变化以及文字或界面的前后变化。",
+    ].join("\n");
+  }
+
+  const prompt = `${DEFAULT_VISION_PROMPT}\n${extra}`;
+  const promptHash = createHash("sha256").update(prompt).digest("hex").slice(0, 12);
+  return { prompt, promptHash };
+}
 
 export class PiBridge implements AgentBridge {
   private readonly bin: string;
@@ -124,11 +154,11 @@ export class PiBridge implements AgentBridge {
     );
   }
 
-  private hashImages(images: string[]): string {
+  private hashImages(images: string[], promptHash: string): string {
     const fileHashes = images
       .map((imgPath) => createHash("sha256").update(readFileSync(imgPath)).digest("hex"))
       .join(",");
-    return `v1:${VISION_PROMPT_HASH}:${fileHashes}`;
+    return `v1:${promptHash}:${fileHashes}`;
   }
 
   private loadSessionEpochs(): void {
@@ -244,7 +274,8 @@ export class PiBridge implements AgentBridge {
       throw new TaskAbortedError();
     }
 
-    const cacheKey = this.hashImages(images);
+    const { prompt: visionPrompt, promptHash } = buildVisionPrompt(images);
+    const cacheKey = this.hashImages(images, promptHash);
     const cached = this.visionCache.get(cacheKey);
     if (cached) {
       // Refresh insertion order for LRU eviction.
@@ -266,7 +297,7 @@ export class PiBridge implements AgentBridge {
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: this.cwd,
       env: process.env,
-      stdin: new TextEncoder().encode(DEFAULT_VISION_PROMPT),
+      stdin: new TextEncoder().encode(visionPrompt),
       stdout: "pipe",
       stderr: "pipe",
     });
