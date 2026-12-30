@@ -408,6 +408,17 @@ describe("splitWebhookMessages", () => {
       expect(chunk.length).toBeLessThanOrEqual(500);
     }
   });
+
+  test("splits sentences, trims trailing periods, keeps expressive punctuation and block markdown", () => {
+    expect(splitWebhookMessages("哇，真不错！我这就帮你看看。")).toEqual([
+      "哇，真不错！",
+      "我这就帮你看看",
+    ]);
+    expect(splitWebhookMessages("今天好热啊？")).toEqual(["今天好热啊？"]);
+    expect(splitWebhookMessages("## 结论\n第一句。\n第二句。")).toEqual([
+      "## 结论\n第一句。\n第二句。",
+    ]);
+  });
 });
 
 describe("deliverDingTalkReply", () => {

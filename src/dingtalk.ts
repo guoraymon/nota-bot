@@ -19,6 +19,7 @@ import {
 } from "./dingtalk-parser";
 import { getMediaUserErrorMessage, ingestInboundMedia, type VideoCache } from "./media";
 import { MessageBatcher } from "./message-batcher";
+import { computeTypingDelayMs } from "./reply-segment";
 import type { DeliveryTarget } from "./scheduler/types";
 import type { StickerLibrary } from "./stickers";
 
@@ -88,7 +89,7 @@ export async function deliverDingTalkReply(params: DeliverDingTalkReplyParams): 
   }
   if (extracted.stickerPath) {
     if (extracted.text) {
-      const delayMs = params.stickerDelayMs ?? 450 + Math.floor(Math.random() * 350);
+      const delayMs = params.stickerDelayMs ?? computeTypingDelayMs("");
       if (delayMs > 0) {
         await Bun.sleep(delayMs);
       }
@@ -112,11 +113,10 @@ async function replyViaWebhook(
 ): Promise<void> {
   const bubbles = splitWebhookMessages(content);
   for (let i = 0; i < bubbles.length; i++) {
-    if (i > 0) {
-      const delayMs = 450 + Math.floor(Math.random() * 400);
-      await Bun.sleep(delayMs);
-    }
     const bubble = bubbles[i]!;
+    if (i > 0) {
+      await Bun.sleep(computeTypingDelayMs(bubble));
+    }
     // Only @-mention on the first bubble in group chat to avoid repeated pings.
     const at = i === 0 && atUserId ? { atUserIds: [atUserId] } : undefined;
     const payload = hasMarkdown(bubble)

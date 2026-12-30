@@ -690,4 +690,71 @@ describe("deliverQQReply", () => {
       { target: { scope: "c2c", targetId: "u1" }, path: "/tmp/happy.png" },
     ]);
   });
+
+  test("segments passive multi-sentence replies and strips trailing periods while keeping !", async () => {
+    const chunks: string[] = [];
+    await deliverQQReply({
+      rawReply: "哇，这视频太会整活啦！我刚刚看完。确实有意思。",
+      replyTarget: { scope: "group", targetId: "g1", msgId: "m3" },
+      chunkDelayMs: 0,
+      stickerDelayMs: 0,
+      sendText: async (_t, chunk) => {
+        chunks.push(chunk);
+      },
+      sendImage: async () => undefined,
+    });
+
+    expect(chunks).toEqual(["哇，这视频太会整活啦！", "我刚刚看完", "确实有意思"]);
+  });
+
+  test("caps passive text bubbles at 3 when a sticker is attached so all stay within ReplyLimiter(4)", async () => {
+    const limiter = new ReplyLimiter({ limit: 4 });
+    const textReports: Array<{ fallbackProactive: boolean; ok: boolean }> = [];
+    const imageReports: Array<{ fallbackProactive: boolean; ok: boolean }> = [];
+    const chunks: string[] = [];
+
+    await deliverQQReply({
+      rawReply: "第一句挺有意思的。第二句接着补充一下。第三句再聊个梗。第四句也写上了。\n[sticker:happy]",
+      stickers: fakeStickers,
+      replyTarget: { scope: "group", targetId: "g1", msgId: "m4" },
+      replyLimiter: limiter,
+      chunkDelayMs: 0,
+      stickerDelayMs: 0,
+      sendText: async (_t, chunk) => {
+        chunks.push(chunk);
+      },
+      sendImage: async () => undefined,
+      onChunkResult: (info) => {
+        textReports.push({ fallbackProactive: info.fallbackProactive, ok: info.ok });
+      },
+      onImageResult: (info) => {
+        imageReports.push({ fallbackProactive: info.fallbackProactive, ok: info.ok });
+      },
+    });
+
+    expect(chunks).toHaveLength(3);
+    expect(textReports).toEqual([
+      { fallbackProactive: false, ok: true },
+      { fallbackProactive: false, ok: true },
+      { fallbackProactive: false, ok: true },
+    ]);
+    expect(imageReports).toEqual([{ fallbackProactive: false, ok: true }]);
+    expect(limiter.checkLimit("m4").remaining).toBe(0);
+  });
+
+  test("does not segment proactive replies without msgId", async () => {
+    const chunks: string[] = [];
+    await deliverQQReply({
+      rawReply: "定时播报第一句。定时播报第二句。",
+      replyTarget: { scope: "group", targetId: "g1" },
+      chunkDelayMs: 0,
+      stickerDelayMs: 0,
+      sendText: async (_t, chunk) => {
+        chunks.push(chunk);
+      },
+      sendImage: async () => undefined,
+    });
+
+    expect(chunks).toEqual(["定时播报第一句。定时播报第二句。"]);
+  });
 });

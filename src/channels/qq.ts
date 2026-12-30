@@ -22,6 +22,7 @@ import type { ChannelConfig } from "../config";
 import { splitMarkdownChunks } from "../delivery";
 import { cleanupStaleMedia } from "../dingtalk-api";
 import { MessageBatcher } from "../message-batcher";
+import { computeTypingDelayMs, segmentChatReply } from "../reply-segment";
 import type { DeliveryTarget } from "../scheduler/types";
 import type { StickerLibrary } from "../stickers";
 import { GroupContextBuffer } from "./qq-group-context";
@@ -97,6 +98,8 @@ export interface DeliverQQTextParams {
   replyLimiter?: ReplyLimiter;
   maxChunkChars?: number;
   chunkDelayMs?: number;
+  segment?: boolean;
+  maxSegments?: number;
   onChunkResult?: (info: DeliverQQChunkResult) => void;
 }
 
@@ -191,8 +194,10 @@ export function formatQQIdReply(params: {
 
 export async function deliverQQText(params: DeliverQQTextParams): Promise<void> {
   const maxChars = params.maxChunkChars ?? DEFAULT_MAX_CHUNK_CHARS;
-  const delayMs = params.chunkDelayMs ?? DEFAULT_CHUNK_DELAY_MS;
-  const chunks = splitMarkdownChunks(params.content, maxChars);
+  const parts = params.segment
+    ? segmentChatReply(params.content, { maxSegments: params.maxSegments })
+    : [params.content];
+  const chunks = parts.flatMap((part) => splitMarkdownChunks(part, maxChars));
   if (chunks.length === 0) {
     return;
   }
@@ -203,11 +208,18 @@ export async function deliverQQText(params: DeliverQQTextParams): Promise<void> 
   };
 
   for (let i = 0; i < chunks.length; i++) {
-    if (i > 0 && delayMs > 0) {
-      await Bun.sleep(delayMs);
-    }
-
     const chunk = chunks[i]!;
+    if (i > 0) {
+      const delayMs =
+        params.chunkDelayMs !== undefined
+          ? params.chunkDelayMs
+          : params.segment
+            ? computeTypingDelayMs(chunk)
+            : DEFAULT_CHUNK_DELAY_MS;
+      if (delayMs > 0) {
+        await Bun.sleep(delayMs);
+      }
+    }
     const startedAt = Date.now();
     const msgId = params.replyTarget.msgId;
 
@@ -394,8 +406,15 @@ export async function deliverQQReply(params: DeliverQQReplyParams): Promise<void
   const extracted = params.stickers
     ? params.stickers.extract(params.rawReply)
     : { text: params.rawReply };
+  const isPassive = Boolean(params.replyTarget.msgId);
+  const hasSticker = Boolean(extracted.stickerPath);
 
   if (extracted.text) {
+    let maxSegments = hasSticker ? 3 : 4;
+    if (isPassive && params.replyLimiter && params.replyTarget.msgId) {
+      const remaining = params.replyLimiter.checkLimit(params.replyTarget.msgId).remaining;
+      maxSegments = Math.max(1, Math.min(maxSegments, remaining - (hasSticker ? 1 : 0)));
+    }
     await deliverQQText({
       content: extracted.text,
       replyTarget: params.replyTarget,
@@ -403,13 +422,15 @@ export async function deliverQQReply(params: DeliverQQReplyParams): Promise<void
       replyLimiter: params.replyLimiter,
       maxChunkChars: params.maxChunkChars,
       chunkDelayMs: params.chunkDelayMs,
+      segment: isPassive,
+      maxSegments,
       onChunkResult: params.onChunkResult,
     });
   }
 
   if (extracted.stickerPath) {
     if (extracted.text) {
-      const delayMs = params.stickerDelayMs ?? 0;
+      const delayMs = params.stickerDelayMs ?? (isPassive ? computeTypingDelayMs("") : 0);
       if (delayMs > 0) {
         await Bun.sleep(delayMs);
       }

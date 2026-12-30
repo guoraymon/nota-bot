@@ -1,4 +1,5 @@
 import { splitMarkdownChunks } from "./delivery";
+import { segmentChatReply } from "./reply-segment";
 
 export function hasMarkdown(text: string): boolean {
   return /(^|\n)\s*(#{1,6}\s|[-*+]\s|\d+\.\s|```|>)|\*\*[^*]+\*\*|`[^`]+`/.test(text);
@@ -21,18 +22,7 @@ export function normalizeDingTalkMarkdown(text: string): string {
 }
 
 export function splitChatBubbles(text: string): string[] {
-  const trimmed = text.trim();
-  if (!trimmed || hasMarkdown(trimmed) || trimmed.length > 240) {
-    return [trimmed];
-  }
-  const parts = trimmed
-    .split(/\r?\n\s*\r?\n/)
-    .map((p) => p.trim())
-    .filter(Boolean);
-  if (parts.length >= 2 && parts.length <= 4 && parts.every((p) => p.length <= 90)) {
-    return parts;
-  }
-  return [trimmed];
+  return segmentChatReply(text);
 }
 
 export function splitWebhookMessages(content: string, maxChars = 3500): string[] {
