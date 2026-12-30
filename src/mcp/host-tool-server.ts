@@ -11,6 +11,7 @@ export interface McpTurnContext {
   readonly sessionId: string;
   readonly systemPromptFile?: string;
   readonly onProgress?: (text: string) => void | Promise<void>;
+  readonly onSubtaskNotice?: (notice: string) => void;
   readonly images?: readonly string[];
   readonly memoryContext?: MemoryTurnContext;
   readonly deliveryTarget?: DeliveryTarget;

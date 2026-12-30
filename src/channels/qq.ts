@@ -747,6 +747,7 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       deliveryTarget,
     };
 
+    const subtaskNotices: string[] = [];
     let cleanupMedia: (() => void) | undefined;
     try {
       const media = await ingestInboundMedia({
@@ -769,6 +770,12 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         onProgress: async (text) => {
           await sendReply(meta.sessionId, meta.replyTarget, text);
         },
+        onSubtaskNotice: (notice) => {
+          const trimmed = notice.trim();
+          if (trimmed) {
+            subtaskNotices.push(trimmed);
+          }
+        },
         actor,
       });
       if (!reply.trim()) {
@@ -776,6 +783,14 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         return;
       }
       await sendReply(meta.sessionId, meta.replyTarget, reply);
+      for (const notice of subtaskNotices) {
+        await Bun.sleep(350);
+        try {
+          await sendReplyTextOnly(meta.sessionId, meta.replyTarget, notice);
+        } catch (noticeErr) {
+          console.error(`${scopeLabel} failed to send subtask notice:`, noticeErr);
+        }
+      }
       if (meta.isGroup && !isCommand) {
         if (meta.triggerKind === "ambient") {
           conversationGate.recordAmbient(meta.sessionId);

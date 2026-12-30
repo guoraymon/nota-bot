@@ -356,6 +356,7 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
     );
 
     const sendReply = createSendReply(meta);
+    const subtaskNotices: string[] = [];
     let cleanupMedia: (() => void) | undefined;
     try {
       const media = await ingestInboundMedia({
@@ -373,6 +374,12 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
       const reply = await options.agent.ask(meta.sessionId, prompt, {
         systemPromptFile: options.systemPromptFile,
         onProgress: sendReply,
+        onSubtaskNotice: (notice) => {
+          const trimmed = notice.trim();
+          if (trimmed) {
+            subtaskNotices.push(trimmed);
+          }
+        },
         images: media.imagePaths.length > 0 ? media.imagePaths : undefined,
         actor: {
           channel: "dingtalk",
@@ -389,6 +396,14 @@ export async function startDingTalkBot(options: DingTalkBotOptions): Promise<Din
         return;
       }
       await sendReply(reply);
+      for (const notice of subtaskNotices) {
+        await Bun.sleep(350);
+        try {
+          await replyViaWebhook(meta.webhook, notice, undefined, meta.logMeta);
+        } catch (noticeErr) {
+          console.error(`${meta.logScope} failed to send subtask notice:`, noticeErr);
+        }
+      }
     } catch (err) {
       console.error(`${meta.logScope} agent bridge error for ${meta.userId}:`, err);
       const fallbackText =

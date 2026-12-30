@@ -27,6 +27,7 @@ export interface TaskAgentControllerOptions {
   retentionDays?: number;
   nowProvider?: () => Date;
   mediaDir?: string;
+  creationNotice?: string;
 }
 
 export interface TaskAgentController {
@@ -461,6 +462,10 @@ export function createTaskAgentController(
             cleanupStagedImages(stagedImages);
           });
 
+        const notice = options.creationNotice?.trim();
+        if (notice) {
+          turnCtx?.onSubtaskNotice?.(notice);
+        }
         const prefix = cancelledPrevious
           ? "已中断上一个未完成的查询并重新受理"
           : shouldContinue && !resumed

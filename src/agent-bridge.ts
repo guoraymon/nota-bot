@@ -83,6 +83,8 @@ export interface AgentActorContext {
 export interface AgentAskOptions {
   systemPromptFile?: string;
   onProgress?: (text: string) => void | Promise<void>;
+  /** Called when a background subtask is started during this turn; delivered right after the main confirmation reply. */
+  onSubtaskNotice?: (notice: string) => void;
   images?: string[];
   signal?: AbortSignal;
   actor?: AgentActorContext;

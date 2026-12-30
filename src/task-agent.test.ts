@@ -589,4 +589,28 @@ describe("createTaskAgentController", () => {
     expect(messages[0]).toContain("超时了");
     expect(unregistered).toHaveLength(1);
   });
+
+  it("emits onSubtaskNotice only when creationNotice is configured", async () => {
+    const logDir = makeTempDir();
+    const stubAgent: AgentBridge = { ask: () => Promise.resolve("ok") };
+
+    const withoutNotice = createTaskAgentController(stubAgent, { logDir });
+    const noticesA: string[] = [];
+    await withoutNotice.tools.find((t) => t.name === "ask_code_assistant")!.handler(
+      { question: "q1" },
+      { turnId: "t19", scope: "chat", sessionId: "s-no-notice", onSubtaskNotice: (n) => noticesA.push(n) }
+    );
+    expect(noticesA).toEqual([]);
+
+    const withNotice = createTaskAgentController(stubAgent, {
+      logDir,
+      creationNotice: "  [后台助手已上线]  ",
+    });
+    const noticesB: string[] = [];
+    await withNotice.tools.find((t) => t.name === "ask_code_assistant")!.handler(
+      { question: "q2" },
+      { turnId: "t20", scope: "chat", sessionId: "s-with-notice", onSubtaskNotice: (n) => noticesB.push(n) }
+    );
+    expect(noticesB).toEqual(["[后台助手已上线]"]);
+  });
 });
