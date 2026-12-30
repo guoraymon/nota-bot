@@ -391,20 +391,65 @@ export class Scheduler {
     try {
       const validatedConfig = handler.validateConfig(job.taskConfig);
       const result = await handler.execute(validatedConfig, ctx);
-      const finishedAt = this.clock();
 
       const freshJob = this.store.getJob(job.id) ?? job;
       const isSilent = Boolean(result.silent || !result.output?.trim());
+
+      let allDeliveriesFailed = false;
+      let deliveryError: string | undefined;
 
       if (!isSilent && result.output) {
         const deliveryResults = await this.delivery.sendAll(freshJob.targets, result.output);
         const failedDeliveries = deliveryResults.filter((r) => !r.ok);
         if (failedDeliveries.length > 0) {
+          allDeliveriesFailed = failedDeliveries.length === deliveryResults.length;
           this.logger.warn(
             `[Scheduler] job ${job.id} run ${runId}: ${failedDeliveries.length}/${deliveryResults.length} delivery target(s) failed:`,
             failedDeliveries.map((f) => f.error)
           );
+          const reasons = failedDeliveries.map((f) => f.error ?? "unknown error").join("; ");
+          deliveryError = truncate(
+            allDeliveriesFailed
+              ? `消息投递全部失败 (${failedDeliveries.length}/${deliveryResults.length}): ${reasons}`
+              : `消息部分投递失败 (${failedDeliveries.length}/${deliveryResults.length}): ${reasons}`,
+            MAX_ERROR_CHARS
+          );
         }
+      }
+
+      const finishedAt = this.clock();
+
+      if (allDeliveriesFailed) {
+        const failedRun: ScheduledRun = {
+          ...runningRun,
+          finishedAt,
+          status: "failed",
+          silent: false,
+          output: result.output ? truncate(result.output, MAX_OUTPUT_CHARS) : undefined,
+          error: deliveryError,
+        };
+        this.store.saveRun(failedRun);
+
+        const failures = freshJob.consecutiveFailures + 1;
+        const isScheduledOneShot = freshJob.schedule.type === "at" && trigger !== "manual";
+        const shouldDisable = isScheduledOneShot || failures >= MAX_CONSECUTIVE_FAILURES;
+
+        this.store.saveJob({
+          ...freshJob,
+          state: shouldDisable ? "disabled" : freshJob.state,
+          disabledReason: shouldDisable ? "failures" : freshJob.disabledReason,
+          nextRunAt: shouldDisable ? undefined : freshJob.nextRunAt,
+          lastRunAt: finishedAt,
+          lastStatus: "failed",
+          consecutiveFailures: failures,
+          stateData: currentStateData,
+          updatedAt: finishedAt,
+        });
+
+        this.logger.error(
+          `[Scheduler] job ${job.id} (${job.name}) delivery failed in ${finishedAt - startedAt}ms: ${deliveryError}`
+        );
+        return failedRun;
       }
 
       const finalStatus = isSilent ? "silent" : "succeeded";
@@ -414,6 +459,7 @@ export class Scheduler {
         status: finalStatus,
         silent: isSilent,
         output: result.output ? truncate(result.output, MAX_OUTPUT_CHARS) : undefined,
+        error: deliveryError,
       };
       this.store.saveRun(completedRun);
 

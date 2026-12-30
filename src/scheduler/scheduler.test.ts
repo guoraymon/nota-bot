@@ -233,4 +233,143 @@ describe("Scheduler", () => {
       env.store.close();
     }
   });
+
+  test("marks recurring run failed when all delivery targets fail and disables after 3 failures", async () => {
+    const env = createTestEnv(Date.parse("2026-12-29T01:30:00Z"));
+    try {
+      env.delivery.register("dingtalk", "fail", {
+        async send() {
+          throw new Error("QPS limit exceeded");
+        },
+      });
+      env.scheduler.registerHandler({
+        type: "demo",
+        validateConfig: (c) => c,
+        async execute() {
+          return { output: "important reminder" };
+        },
+      });
+      env.store.saveJob(
+        makeJob({
+          lastResultSummary: "previous summary",
+          targets: [{ channel: "dingtalk", channelKey: "fail", isGroup: false, userId: "u1" }],
+        })
+      );
+
+      const run1 = await env.scheduler.runNow("job_1");
+      expect(run1.status).toBe("failed");
+      expect(run1.output).toBe("important reminder");
+      expect(run1.error).toContain("消息投递全部失败");
+      expect(run1.error).toContain("QPS limit exceeded");
+
+      const after1 = env.store.getJob("job_1")!;
+      expect(after1.state).toBe("active");
+      expect(after1.lastStatus).toBe("failed");
+      expect(after1.consecutiveFailures).toBe(1);
+      expect(after1.lastResultSummary).toBe("previous summary");
+
+      await env.scheduler.runNow("job_1");
+      await env.scheduler.runNow("job_1");
+
+      const after3 = env.store.getJob("job_1")!;
+      expect(after3.state).toBe("disabled");
+      expect(after3.disabledReason).toBe("failures");
+      expect(after3.consecutiveFailures).toBe(3);
+      expect(after3.nextRunAt).toBeUndefined();
+      expect(after3.lastResultSummary).toBe("previous summary");
+      expect(env.sent).toEqual([]);
+    } finally {
+      await env.scheduler.stop();
+      env.store.close();
+    }
+  });
+
+  test("disables scheduled one-shot job instead of archiving when all deliveries fail", async () => {
+    const at = Date.parse("2026-12-29T02:00:00Z");
+    const env = createTestEnv(at);
+    try {
+      env.delivery.register("dingtalk", "fail", {
+        async send() {
+          throw new Error("403 QpsLimitForApi");
+        },
+      });
+      env.scheduler.registerHandler({
+        type: "demo",
+        validateConfig: (c) => c,
+        async execute() {
+          return { output: "one-shot reminder" };
+        },
+      });
+      env.store.saveJob(
+        makeJob({
+          id: "once_fail",
+          schedule: { type: "at", at: "2026-12-29T02:00:00Z" },
+          nextRunAt: at,
+          targets: [{ channel: "dingtalk", channelKey: "fail", isGroup: false, userId: "u1" }],
+        })
+      );
+
+      await env.scheduler.tick();
+      await waitForIdle(env.store, "once_fail");
+
+      const job = env.store.getJob("once_fail")!;
+      expect(job.state).toBe("disabled");
+      expect(job.disabledReason).toBe("failures");
+      expect(job.lastStatus).toBe("failed");
+      expect(job.nextRunAt).toBeUndefined();
+
+      const runs = env.store.listRuns("once_fail");
+      expect(runs[0]?.status).toBe("failed");
+      expect(runs[0]?.output).toBe("one-shot reminder");
+      expect(runs[0]?.error).toContain("消息投递全部失败");
+    } finally {
+      await env.scheduler.stop();
+      env.store.close();
+    }
+  });
+
+  test("records partial delivery error while keeping run succeeded", async () => {
+    const env = createTestEnv(Date.parse("2026-12-29T01:30:00Z"));
+    try {
+      env.delivery.register("dingtalk", "ok", {
+        async send(_target, content) {
+          env.sent.push(content);
+        },
+      });
+      env.delivery.register("dingtalk", "fail", {
+        async send() {
+          throw new Error("target down");
+        },
+      });
+      env.scheduler.registerHandler({
+        type: "demo",
+        validateConfig: (c) => c,
+        async execute() {
+          return { output: "broadcast" };
+        },
+      });
+      env.store.saveJob(
+        makeJob({
+          consecutiveFailures: 2,
+          targets: [
+            { channel: "dingtalk", channelKey: "ok", isGroup: true, conversationId: "cid_ok" },
+            { channel: "dingtalk", channelKey: "fail", isGroup: false, userId: "u_fail" },
+          ],
+        })
+      );
+
+      const run = await env.scheduler.runNow("job_1");
+      expect(run.status).toBe("succeeded");
+      expect(run.error).toContain("消息部分投递失败 (1/2)");
+      expect(run.error).toContain("target down");
+      expect(env.sent).toEqual(["broadcast"]);
+
+      const job = env.store.getJob("job_1")!;
+      expect(job.lastStatus).toBe("succeeded");
+      expect(job.consecutiveFailures).toBe(0);
+    } finally {
+      await env.scheduler.stop();
+      env.store.close();
+    }
+  });
 });

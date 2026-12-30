@@ -6,6 +6,29 @@ import { extractTitle, hasMarkdown, normalizeDingTalkMarkdown } from "./dingtalk
 
 export const MEDIA_DIR = join(tmpdir(), "nota-bot-media");
 
+const DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
+
+export interface DingTalkOpenApiClientOptions {
+  fetch?: (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+  sleep?: (ms: number) => Promise<void>;
+  retryDelaysMs?: readonly number[];
+  logger?: Pick<Console, "warn">;
+}
+
+export function isDingTalkRateLimitResponse(status: number, bodyText: string): boolean {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  try {
+    const parsed = JSON.parse(bodyText) as { code?: unknown };
+    if (typeof parsed.code === "string" && parsed.code.includes("QpsLimit")) {
+      return true;
+    }
+  } catch {
+    // ignore invalid JSON and fall back to substring match
+  }
+  return bodyText.includes("QpsLimit");
+}
+
 function extFromContentType(contentType: string | null): string {
   const ct = (contentType ?? "").toLowerCase();
   if (ct.includes("jpeg") || ct.includes("jpg")) return ".jpg";
@@ -36,7 +59,16 @@ export function cleanupStaleMedia(maxAgeMs = 24 * 60 * 60 * 1000, now = Date.now
   return removed;
 }
 
-export function createDingTalkOpenApiClient(clientId: string, clientSecret: string) {
+export function createDingTalkOpenApiClient(
+  clientId: string,
+  clientSecret: string,
+  options: DingTalkOpenApiClientOptions = {}
+) {
+  const fetchFn = options.fetch ?? globalThis.fetch;
+  const sleep = options.sleep ?? ((ms: number) => Bun.sleep(ms));
+  const retryDelaysMs = options.retryDelaysMs ?? DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS;
+  const logger = options.logger ?? console;
+
   let cachedToken: { token: string; expiresAt: number } | undefined;
   const mediaIdCache = new Map<string, { mediaId: string; expiresAt: number }>();
 
@@ -44,7 +76,7 @@ export function createDingTalkOpenApiClient(clientId: string, clientSecret: stri
     if (cachedToken && Date.now() < cachedToken.expiresAt) {
       return cachedToken.token;
     }
-    const res = await fetch("https://api.dingtalk.com/v1.0/oauth2/accessToken", {
+    const res = await fetchFn("https://api.dingtalk.com/v1.0/oauth2/accessToken", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ appKey: clientId, appSecret: clientSecret }),
@@ -88,22 +120,35 @@ export function createDingTalkOpenApiClient(clientId: string, clientSecret: stri
           msgParam: params.msgParam,
         };
 
-    const res = await fetch(endpoint, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "x-acs-dingtalk-access-token": accessToken,
-      },
-      body: JSON.stringify(body),
-    });
-    if (!res.ok) {
-      throw new Error(`DingTalk ${params.actionLabel} failed (${res.status}): ${await res.text()}`);
+    for (let attempt = 0; ; attempt++) {
+      const accessToken = await getAccessToken();
+      const res = await fetchFn(endpoint, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-acs-dingtalk-access-token": accessToken,
+        },
+        body: JSON.stringify(body),
+      });
+      if (res.ok) {
+        return;
+      }
+      const errText = await res.text();
+      const delayMs = retryDelaysMs[attempt];
+      if (delayMs !== undefined && isDingTalkRateLimitResponse(res.status, errText)) {
+        logger.warn(
+          `[DingTalk] ${params.actionLabel} rate-limited (${res.status}), retrying in ${delayMs}ms (attempt ${attempt + 1}/${retryDelaysMs.length})`
+        );
+        await sleep(delayMs);
+        continue;
+      }
+      throw new Error(`DingTalk ${params.actionLabel} failed (${res.status}): ${errText}`);
     }
   }
 
   async function downloadImage(downloadCode: string, robotCode: string): Promise<string> {
     const accessToken = await getAccessToken();
-    const metaRes = await fetch("https://api.dingtalk.com/v1.0/robot/messageFiles/download", {
+    const metaRes = await fetchFn("https://api.dingtalk.com/v1.0/robot/messageFiles/download", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -119,7 +164,7 @@ export function createDingTalkOpenApiClient(clientId: string, clientSecret: stri
       throw new Error("DingTalk file download response missing downloadUrl");
     }
 
-    const fileRes = await fetch(meta.downloadUrl);
+    const fileRes = await fetchFn(meta.downloadUrl);
     if (!fileRes.ok) {
       throw new Error(`DingTalk image fetch failed (${fileRes.status})`);
     }
@@ -139,7 +184,7 @@ export function createDingTalkOpenApiClient(clientId: string, clientSecret: stri
     const accessToken = await getAccessToken();
     const form = new FormData();
     form.append("media", Bun.file(filePath));
-    const res = await fetch(
+    const res = await fetchFn(
       `https://oapi.dingtalk.com/media/upload?access_token=${encodeURIComponent(accessToken)}&type=image`,
       { method: "POST", body: form }
     );
