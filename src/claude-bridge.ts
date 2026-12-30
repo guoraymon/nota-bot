@@ -9,7 +9,7 @@ import {
   type AgentBridge,
   type AgentRunMetrics,
 } from "./agent-bridge";
-import { parseStoryboardInfo } from "./image-normalize";
+import { formatClockTime, parseStoryboardInfo } from "./image-normalize";
 import type { SafetyGuard } from "./safety";
 
 export interface ClaudeBridgeOptions {
@@ -442,9 +442,13 @@ export class ClaudeBridge implements AgentBridge {
         ? `[用户附带了以下图片，如与当前排查有关请使用 Read 工具查看原图细节后再回答（若包含无关表情包请忽略）：\n${images
             .map((p) => {
               const sb = parseStoryboardInfo(p);
-              return sb
-                ? `- ${p}（动图分镜图：${sb.cols}列×${sb.rows}行共 ${sb.frames} 帧，按从左到右、从上到下为时间顺序）`
-                : `- ${p}`;
+              if (!sb) return `- ${p}`;
+              if (sb.kind === "video") {
+                const start = formatClockTime(sb.startSec ?? 0);
+                const end = formatClockTime(sb.endSec ?? 0);
+                return `- ${p}（视频分镜图 ${start}–${end}：${sb.cols}列×${sb.rows}行共 ${sb.frames} 帧，按从左到右、从上到下为时间顺序）`;
+              }
+              return `- ${p}（动图分镜图：${sb.cols}列×${sb.rows}行共 ${sb.frames} 帧，按从左到右、从上到下为时间顺序）`;
             })
             .join("\n")}\n]\n\n${prompt}`
         : prompt;

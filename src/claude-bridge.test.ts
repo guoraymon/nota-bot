@@ -259,6 +259,35 @@ describe("ClaudeBridge TaskExecutionError classification", () => {
       `- ${resolve(sbPath)}（动图分镜图：2列×4行共 8 帧，按从左到右、从上到下为时间顺序）`
     );
   });
+
+  it("annotates video storyboard images with time ranges", async () => {
+    const dir = makeTempDir();
+    const imgDir = makeTempDir();
+    const staticPath = join(imgDir, "ui.png");
+    const animPath = join(imgDir, "anim-storyboard-3x3-9f.png");
+    const videoPath = join(imgDir, "clip-vstoryboard-2x4-8f-30s-60s.png");
+    writeFileSync(staticPath, "png-bytes");
+    writeFileSync(animPath, "anim-bytes");
+    writeFileSync(videoPath, "vid-bytes");
+
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-vsb-images",
+      `const stdinText = await new Response(Bun.stdin.stream()).text();\nprocess.stdout.write(stdinText);\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    const out = await bridge.ask("s-vsb-img", "check video", {
+      images: [staticPath, animPath, videoPath],
+    });
+    expect(out).toContain(`- ${resolve(staticPath)}\n`);
+    expect(out).toContain(
+      `- ${resolve(animPath)}（动图分镜图：3列×3行共 9 帧，按从左到右、从上到下为时间顺序）`
+    );
+    expect(out).toContain(
+      `- ${resolve(videoPath)}（视频分镜图 00:30–01:00：2列×4行共 8 帧，按从左到右、从上到下为时间顺序）`
+    );
+  });
 });
 
 describe("ClaudeBridge lean startup flags", () => {

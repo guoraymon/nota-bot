@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { killProcessTree, TaskAbortedError, type AgentAskOptions, type AgentBridge } from "./agent-bridge";
-import { parseStoryboardInfo } from "./image-normalize";
+import { formatClockTime, parseStoryboardInfo, type StoryboardInfo } from "./image-normalize";
 import type { SafetyGuard } from "./safety";
 
 export interface PiMcpServerConfig {
@@ -43,6 +43,15 @@ const VISION_PROMPT_HASH = createHash("sha256")
   .digest("hex")
   .slice(0, 12);
 
+function describeStoryboardLabel(info: StoryboardInfo): string {
+  if (info.kind === "video") {
+    const start = formatClockTime(info.startSec ?? 0);
+    const end = formatClockTime(info.endSec ?? 0);
+    return `视频分镜图（时间段 ${start}–${end}，${info.cols}列×${info.rows}行，共 ${info.frames} 帧）`;
+  }
+  return `${info.cols}列×${info.rows}行，共 ${info.frames} 帧`;
+}
+
 function buildVisionPrompt(images: string[]): { prompt: string; promptHash: string } {
   const storyboards = images
     .map((imgPath, idx) => ({ idx, info: parseStoryboardInfo(imgPath) }))
@@ -55,16 +64,32 @@ function buildVisionPrompt(images: string[]): { prompt: string; promptHash: stri
   let extra: string;
   if (images.length === 1) {
     const { info } = storyboards[0]!;
-    extra = `注意：这是一张由动图按时间均匀抽帧拼成的分镜图（${info.cols}列×${info.rows}行，共 ${info.frames} 帧，按从左到右、从上到下为时间顺序）。请重点描述画面随时间的发展过程、动作/表情变化以及文字或界面的前后变化。`;
+    if (info.kind === "video") {
+      const start = formatClockTime(info.startSec ?? 0);
+      const end = formatClockTime(info.endSec ?? 0);
+      extra = `注意：这是一张由短视频按时间均匀抽帧拼成的分镜图（时间段 ${start}–${end}，${info.cols}列×${info.rows}行，共 ${info.frames} 帧，按从左到右、从上到下为时间顺序）。请按时间顺序概括画面中的操作步骤、场景变化、动作过程以及各阶段出现的文字、弹窗或界面状态变化。`;
+    } else {
+      extra = `注意：这是一张由动图按时间均匀抽帧拼成的分镜图（${info.cols}列×${info.rows}行，共 ${info.frames} 帧，按从左到右、从上到下为时间顺序）。请重点描述画面随时间的发展过程、动作/表情变化以及文字或界面的前后变化。`;
+    }
   } else {
+    const hasVideo = storyboards.some(({ info }) => info.kind === "video");
     const lines = storyboards.map(
-      ({ idx, info }) => `- 第 ${idx + 1} 张：${info.cols}列×${info.rows}行，共 ${info.frames} 帧`
+      ({ idx, info }) => `- 第 ${idx + 1} 张：${describeStoryboardLabel(info)}`
     );
-    extra = [
-      "注意：以下图片为动图按时间均匀抽帧拼成的分镜图（每张均按从左到右、从上到下为时间顺序），其余为静态图片：",
-      ...lines,
-      "描述分镜图时请重点说明画面随时间的发展过程、动作/表情变化以及文字或界面的前后变化。",
-    ].join("\n");
+    if (hasVideo) {
+      const hasStatic = storyboards.length < images.length;
+      extra = [
+        `注意：以下图片为按时间均匀抽帧拼成的分镜图（每张均按从左到右、从上到下为时间顺序）${hasStatic ? "，其余为静态图片" : ""}：`,
+        ...lines,
+        "描述分镜图时请按时间顺序概括操作步骤、场景/动作变化以及文字、弹窗或界面状态的前后变化。",
+      ].join("\n");
+    } else {
+      extra = [
+        "注意：以下图片为动图按时间均匀抽帧拼成的分镜图（每张均按从左到右、从上到下为时间顺序），其余为静态图片：",
+        ...lines,
+        "描述分镜图时请重点说明画面随时间的发展过程、动作/表情变化以及文字或界面的前后变化。",
+      ].join("\n");
+    }
   }
 
   const prompt = `${DEFAULT_VISION_PROMPT}\n${extra}`;

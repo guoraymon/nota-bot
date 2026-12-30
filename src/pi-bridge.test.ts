@@ -197,4 +197,57 @@ describe("PiBridge vision cache key", () => {
     expect(calls[2]).toContain("第 2 张：3列×2行，共 6 帧");
     expect(calls[2]).toContain("其余为静态图片");
   });
+
+  it("includes time-range hints for single and multi-segment video storyboards", async () => {
+    const dir = makeTempDir();
+    const v1 = join(dir, "clip-p1-vstoryboard-2x4-8f-0s-30s.png");
+    const v2 = join(dir, "clip-p2-vstoryboard-2x4-8f-30s-60s.png");
+    writeFileSync(v1, Buffer.from("video-bytes-1"));
+    writeFileSync(v2, Buffer.from("video-bytes-2"));
+
+    const logPath = join(dir, "vision-video-stdin.jsonl");
+    const fakeScript = join(dir, "fake-pi-vid.ts");
+    await Bun.write(
+      fakeScript,
+      [
+        `import { appendFileSync } from "node:fs";`,
+        `const args = process.argv.slice(2);`,
+        `const stdinText = await new Response(Bun.stdin.stream()).text();`,
+        `if (args.includes("--no-session")) {`,
+        `  appendFileSync(${JSON.stringify(logPath)}, JSON.stringify({ stdin: stdinText }) + "\\n");`,
+        `  process.stdout.write("vid-summary:" + stdinText.length);`,
+        `} else {`,
+        `  process.stdout.write(stdinText);`,
+        `}`,
+      ].join("\n") + "\n"
+    );
+
+    let bin = process.execPath;
+    if (process.platform === "win32") {
+      const fakeBin = join(dir, "fake-pi-vid.cmd");
+      await Bun.write(fakeBin, `@echo off\r\n"${process.execPath}" "${fakeScript}" %*\r\n`);
+      bin = fakeBin;
+    } else {
+      const fakeBin = join(dir, "fake-pi-vid.sh");
+      await Bun.write(fakeBin, `#!/bin/sh\nexec "${process.execPath}" "${fakeScript}" "$@"\n`);
+      Bun.spawnSync(["chmod", "+x", fakeBin]);
+      bin = fakeBin;
+    }
+
+    const bridge = new PiBridge({ bin, cwd: dir, timeoutMs: 10_000 });
+    await bridge.ask("s-vid", "single video", { images: [v1] });
+    await bridge.ask("s-vid", "multi video", { images: [v1, v2] });
+
+    const calls = readFileSync(logPath, "utf8")
+      .trim()
+      .split("\n")
+      .map((line) => (JSON.parse(line) as { stdin: string }).stdin);
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]).toContain("短视频按时间均匀抽帧拼成的分镜图");
+    expect(calls[0]).toContain("时间段 00:00–00:30，2列×4行，共 8 帧");
+    expect(calls[1]).toContain("第 1 张：视频分镜图（时间段 00:00–00:30，2列×4行，共 8 帧）");
+    expect(calls[1]).toContain("第 2 张：视频分镜图（时间段 00:30–01:00，2列×4行，共 8 帧）");
+    expect(calls[1]).not.toContain("其余为静态图片");
+  });
 });

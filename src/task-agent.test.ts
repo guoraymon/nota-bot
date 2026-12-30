@@ -328,6 +328,33 @@ describe("createTaskAgentController", () => {
     await waitFor(() => !existsSync(receivedImages![0]!));
   });
 
+  it("preserves video storyboard suffix when staging video frames", async () => {
+    const logDir = makeTempDir();
+    const srcDir = makeTempDir();
+    const mediaDir = makeTempDir();
+    const srcImage = join(srcDir, "clip-vstoryboard-2x4-8f-0s-30s.png");
+    writeFileSync(srcImage, Buffer.from("fake-vsb-png"));
+
+    let receivedImages: string[] | undefined;
+    const stubAgent: AgentBridge = {
+      ask: (_taskId, _prompt, opts) => {
+        receivedImages = opts?.images;
+        return Promise.resolve("ok");
+      },
+    };
+    const controller = createTaskAgentController(stubAgent, { logDir, mediaDir });
+    const askTool = controller.tools.find((t) => t.name === "ask_code_assistant")!;
+
+    await askTool.handler(
+      { question: "inspect video repro" },
+      { turnId: "t-vsb", scope: "chat", sessionId: "qq-group-vsb", images: [srcImage] }
+    );
+
+    expect(receivedImages).toHaveLength(1);
+    expect(receivedImages![0]!.endsWith("-vstoryboard-2x4-8f-0s-30s.png")).toBe(true);
+    await waitFor(() => !existsSync(receivedImages![0]!));
+  });
+
   it("cleans up staged images when a task is cancelled or fails", async () => {
     const logDir = makeTempDir();
     const srcDir = makeTempDir();
