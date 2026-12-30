@@ -6,20 +6,24 @@ import { basename, dirname, extname, join } from "node:path";
 export const MEDIA_DIR = join(tmpdir(), "nota-bot-media");
 
 const IMAGE_CONVERT_TIMEOUT_MS = 15_000;
-const STORYBOARD_MAX_COMPOSITE_SIDE = 1920;
-const STORYBOARD_PADDING = 6;
-const STORYBOARD_MARGIN = 6;
-const STORYBOARD_BORDER_COLOR = "0xD1D5DB";
+export const STORYBOARD_MAX_COMPOSITE_SIDE = 1920;
+export const STORYBOARD_PADDING = 6;
+export const STORYBOARD_MARGIN = 6;
+export const STORYBOARD_BORDER_COLOR = "0xD1D5DB";
 const STORYBOARD_SUFFIX_RE = /-storyboard-(\d+)x(\d+)-(\d+)f(?=\.[^.]+$)/;
+const VIDEO_STORYBOARD_SUFFIX_RE = /-vstoryboard-(\d+)x(\d+)-(\d+)f-(\d+)s-(\d+)s(?=\.[^.]+$)/;
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".apng", ".jfif"]);
 
 export type ImageFormat = "jpeg" | "png" | "apng" | "gif" | "webp" | "bmp" | "unknown";
 
 export interface StoryboardInfo {
+  readonly kind?: "animation" | "video";
   readonly cols: number;
   readonly rows: number;
   readonly frames: number;
+  readonly startSec?: number;
+  readonly endSec?: number;
 }
 
 export interface StoryboardLayout {
@@ -139,12 +143,49 @@ function extForImageFormat(format: ImageFormat, contentType?: string | null, url
   }
 }
 
+export function formatClockTime(seconds: number): string {
+  const whole = Math.max(0, Math.floor(seconds));
+  const hours = Math.floor(whole / 3600);
+  const minutes = String(Math.floor((whole % 3600) / 60)).padStart(2, "0");
+  const rest = String(whole % 60).padStart(2, "0");
+  return hours > 0 ? `${hours}:${minutes}:${rest}` : `${minutes}:${rest}`;
+}
+
 export function formatStoryboardTag(info: StoryboardInfo): string {
+  if (info.kind === "video") {
+    const start = Math.max(0, Math.round(info.startSec ?? 0));
+    const end = Math.max(start, Math.round(info.endSec ?? start));
+    return `-vstoryboard-${info.cols}x${info.rows}-${info.frames}f-${start}s-${end}s`;
+  }
   return `-storyboard-${info.cols}x${info.rows}-${info.frames}f`;
 }
 
 export function parseStoryboardInfo(filePath: string): StoryboardInfo | undefined {
-  const match = STORYBOARD_SUFFIX_RE.exec(basename(filePath));
+  const name = basename(filePath);
+  const videoMatch = VIDEO_STORYBOARD_SUFFIX_RE.exec(name);
+  if (videoMatch) {
+    const cols = Number(videoMatch[1]);
+    const rows = Number(videoMatch[2]);
+    const frames = Number(videoMatch[3]);
+    const startSec = Number(videoMatch[4]);
+    const endSec = Number(videoMatch[5]);
+    if (
+      !Number.isInteger(cols) ||
+      !Number.isInteger(rows) ||
+      !Number.isInteger(frames) ||
+      !Number.isInteger(startSec) ||
+      !Number.isInteger(endSec) ||
+      cols <= 0 ||
+      rows <= 0 ||
+      frames <= 0 ||
+      endSec < startSec
+    ) {
+      return undefined;
+    }
+    return { kind: "video", cols, rows, frames, startSec, endSec };
+  }
+
+  const match = STORYBOARD_SUFFIX_RE.exec(name);
   if (!match) return undefined;
   const cols = Number(match[1]);
   const rows = Number(match[2]);
@@ -233,7 +274,7 @@ export function planStoryboardLayout(
   return { cols, rows, frameIndices, tileWidth, tileHeight };
 }
 
-function resolveFfprobeBin(
+export function resolveFfprobeBin(
   ffmpegBin: string,
   override?: string | null
 ): string | null {
