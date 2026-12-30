@@ -1,10 +1,9 @@
-import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { extractTitle, hasMarkdown, normalizeDingTalkMarkdown } from "./dingtalk-format";
+import { MEDIA_DIR, saveNormalizedImage } from "./image-normalize";
 
-export const MEDIA_DIR = join(tmpdir(), "nota-bot-media");
+export { MEDIA_DIR } from "./image-normalize";
 
 const DEFAULT_RATE_LIMIT_RETRY_DELAYS_MS = [1500, 3000, 5000] as const;
 
@@ -13,6 +12,7 @@ export interface DingTalkOpenApiClientOptions {
   sleep?: (ms: number) => Promise<void>;
   retryDelaysMs?: readonly number[];
   logger?: Pick<Console, "warn">;
+  mediaDir?: string;
 }
 
 export function isDingTalkRateLimitResponse(status: number, bodyText: string): boolean {
@@ -27,14 +27,6 @@ export function isDingTalkRateLimitResponse(status: number, bodyText: string): b
     // ignore invalid JSON and fall back to substring match
   }
   return bodyText.includes("QpsLimit");
-}
-
-function extFromContentType(contentType: string | null): string {
-  const ct = (contentType ?? "").toLowerCase();
-  if (ct.includes("jpeg") || ct.includes("jpg")) return ".jpg";
-  if (ct.includes("webp")) return ".webp";
-  if (ct.includes("gif")) return ".gif";
-  return ".png";
 }
 
 export function cleanupStaleMedia(maxAgeMs = 24 * 60 * 60 * 1000, now = Date.now()): number {
@@ -168,11 +160,13 @@ export function createDingTalkOpenApiClient(
     if (!fileRes.ok) {
       throw new Error(`DingTalk image fetch failed (${fileRes.status})`);
     }
-    const ext = extFromContentType(fileRes.headers.get("content-type"));
-    mkdirSync(MEDIA_DIR, { recursive: true });
-    const filePath = join(MEDIA_DIR, `${randomUUID()}${ext}`);
-    await Bun.write(filePath, await fileRes.arrayBuffer());
-    return filePath;
+    const bytes = new Uint8Array(await fileRes.arrayBuffer());
+    return saveNormalizedImage(bytes, {
+      contentType: fileRes.headers.get("content-type"),
+      url: meta.downloadUrl,
+      dir: options.mediaDir,
+      sourceLabel: "DingTalk",
+    });
   }
 
   async function uploadImage(filePath: string): Promise<string> {

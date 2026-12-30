@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { createDingTalkOpenApiClient, isDingTalkRateLimitResponse } from "./dingtalk-api";
+import { detectImageFormat, parseStoryboardInfo } from "./image-normalize";
 
 const SILENT_LOGGER = { warn: () => {} };
 
@@ -134,5 +138,48 @@ describe("createDingTalkOpenApiClient retry", () => {
 
     expect(sendCalls).toBe(1);
     expect(sleeps).toEqual([]);
+  });
+});
+
+describe("createDingTalkOpenApiClient downloadImage", () => {
+  test("normalizes multi-frame GIF into a storyboard PNG", async () => {
+    if (!Bun.which("ffmpeg") || !Bun.which("ffprobe")) return;
+    const dir = mkdtempSync(join(tmpdir(), "nota-dt-gif-"));
+    try {
+      const gifPath = join(dir, "sample.gif");
+      Bun.spawnSync([
+        "ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+        "-i", "testsrc=duration=0.6:size=120x120:rate=10", gifPath,
+      ]);
+      const gifBytes = readFileSync(gifPath);
+
+      const client = createDingTalkOpenApiClient("id", "secret", {
+        mediaDir: dir,
+        logger: SILENT_LOGGER,
+        fetch: async (input) => {
+          const url = String(input);
+          if (url.includes("/oauth2/accessToken")) {
+            return tokenResponse();
+          }
+          if (url.includes("/robot/messageFiles/download")) {
+            return new Response(JSON.stringify({ downloadUrl: "https://cdn.example.com/a.gif" }), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(gifBytes, {
+            status: 200,
+            headers: { "Content-Type": "image/gif" },
+          });
+        },
+      });
+
+      const savedPath = await client.downloadImage("code_1", "rb_1");
+      expect(savedPath.endsWith(".png")).toBe(true);
+      expect(parseStoryboardInfo(savedPath)).toEqual({ cols: 3, rows: 2, frames: 6 });
+      expect(detectImageFormat(new Uint8Array(readFileSync(savedPath)))).toBe("png");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

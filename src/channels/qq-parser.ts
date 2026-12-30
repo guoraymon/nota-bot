@@ -1,12 +1,14 @@
-import { randomUUID } from "node:crypto";
-import { mkdirSync, rmSync, statSync } from "node:fs";
-import { extname, join } from "node:path";
+import { extname } from "node:path";
 import type {
   QQBotInboundMessage,
   RefEntry,
   ResolvedQuote,
 } from "@tencent-connect/qqbot-nodejs";
-import { MEDIA_DIR } from "../dingtalk-api";
+import {
+  detectImageFormat,
+  saveNormalizedImage,
+  type ImageFormat,
+} from "../image-normalize";
 
 export const QQ_PASSTHROUGH_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop"]);
 export const QQ_ALL_COMMANDS = new Set(["/reset", "/new", "/cancel", "/stop", "/id"]);
@@ -18,10 +20,8 @@ export const QQ_IMAGE_FETCH_TIMEOUT_MS = 15_000;
 
 const IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".apng", ".jfif"]);
 const EMPTY_FACE_PLACEHOLDER_RE = /【表情:\s*未知表情】/g;
-const QQ_IMAGE_CONVERT_TIMEOUT_MS = 15_000;
-const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
 
-export type QQImageFormat = "jpeg" | "png" | "apng" | "gif" | "webp" | "bmp" | "unknown";
+export type QQImageFormat = ImageFormat;
 
 export interface QQAttachmentLike {
   content_type?: string;
@@ -445,172 +445,19 @@ export function mergeQQBatch<TMeta>(
   };
 }
 
-function extFromContentTypeOrUrl(contentType: string | null, url: string): string {
-  const ct = (contentType ?? "").toLowerCase();
-  if (ct.includes("jpeg") || ct.includes("jpg")) return ".jpg";
-  if (ct.includes("webp")) return ".webp";
-  if (ct.includes("gif")) return ".gif";
-  if (ct.includes("bmp")) return ".bmp";
-  if (ct.includes("apng")) return ".apng";
-  if (ct.includes("png")) return ".png";
-  const urlExt = getFileExtension(url);
-  if (IMAGE_EXTS.has(urlExt)) return urlExt;
-  return ".png";
-}
+export const detectQQImageFormat = detectImageFormat;
 
-function startsWithAscii(bytes: Uint8Array, offset: number, ascii: string): boolean {
-  if (offset + ascii.length > bytes.length) return false;
-  for (let i = 0; i < ascii.length; i++) {
-    if (bytes[offset + i] !== ascii.charCodeAt(i)) return false;
-  }
-  return true;
-}
-
-function isAnimatedPngBytes(bytes: Uint8Array): boolean {
-  let offset = PNG_SIGNATURE.length;
-  while (offset + 8 <= bytes.length) {
-    const chunkLength =
-      (bytes[offset]! * 0x1000000) +
-      ((bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!);
-    const typeOffset = offset + 4;
-    if (startsWithAscii(bytes, typeOffset, "acTL")) return true;
-    if (startsWithAscii(bytes, typeOffset, "IDAT")) return false;
-    const nextOffset = offset + 8 + chunkLength + 4;
-    if (nextOffset <= offset || nextOffset > bytes.length) return false;
-    offset = nextOffset;
-  }
-  return false;
-}
-
-export function detectQQImageFormat(bytes: Uint8Array): QQImageFormat {
-  if (bytes.length >= 4 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff && bytes[3] !== 0xf7) {
-    return "jpeg";
-  }
-  if (bytes.length >= PNG_SIGNATURE.length && PNG_SIGNATURE.every((b, i) => bytes[i] === b)) {
-    return isAnimatedPngBytes(bytes) ? "apng" : "png";
-  }
-  if (startsWithAscii(bytes, 0, "GIF87a") || startsWithAscii(bytes, 0, "GIF89a")) {
-    return "gif";
-  }
-  if (startsWithAscii(bytes, 0, "RIFF") && startsWithAscii(bytes, 8, "WEBP")) {
-    return "webp";
-  }
-  if (bytes.length >= 2 && bytes[0] === 0x42 && bytes[1] === 0x4d) {
-    return "bmp";
-  }
-  return "unknown";
-}
-
-function extForImageFormat(format: QQImageFormat, contentType?: string | null, url?: string): string {
-  switch (format) {
-    case "jpeg":
-      return ".jpg";
-    case "png":
-      return ".png";
-    case "apng":
-      return ".apng";
-    case "gif":
-      return ".gif";
-    case "webp":
-      return ".webp";
-    case "bmp":
-      return ".bmp";
-    default:
-      return extFromContentTypeOrUrl(contentType ?? null, url ?? "");
-  }
-}
-
-export async function saveNormalizedQQImage(
+export function saveNormalizedQQImage(
   bytes: Uint8Array,
   options: {
     contentType?: string | null;
     url?: string;
     dir?: string;
     ffmpegBin?: string | null;
+    ffprobeBin?: string | null;
   } = {}
 ): Promise<string> {
-  if (bytes.byteLength === 0) {
-    throw new Error("QQ image payload is empty");
-  }
-
-  const format = detectQQImageFormat(bytes);
-  const dir = options.dir ?? MEDIA_DIR;
-  mkdirSync(dir, { recursive: true });
-
-  if (format === "jpeg") {
-    const filePath = join(dir, `${randomUUID()}.jpg`);
-    await Bun.write(filePath, bytes);
-    return filePath;
-  }
-
-  if (format === "png") {
-    const filePath = join(dir, `${randomUUID()}.png`);
-    await Bun.write(filePath, bytes);
-    return filePath;
-  }
-
-  const ct = (options.contentType ?? "").toLowerCase();
-  if (format === "unknown" && (ct.startsWith("text/") || ct.startsWith("application/json"))) {
-    throw new Error(`QQ image response is not an image (${options.contentType ?? "unknown"})`);
-  }
-
-  const rawExt = extForImageFormat(format, options.contentType, options.url);
-  const ffmpegBin = options.ffmpegBin !== undefined ? options.ffmpegBin : Bun.which("ffmpeg");
-  if (!ffmpegBin) {
-    if (format === "apng" || format === "unknown") {
-      throw new Error(`Unsupported QQ image format (${format}) and ffmpeg is not available`);
-    }
-    const filePath = join(dir, `${randomUUID()}${rawExt}`);
-    await Bun.write(filePath, bytes);
-    return filePath;
-  }
-
-  const id = randomUUID();
-  const rawPath = join(dir, `${id}-raw${rawExt}`);
-  const outPath = join(dir, `${id}.png`);
-  await Bun.write(rawPath, bytes);
-
-  const proc = Bun.spawn(
-    [ffmpegBin, "-y", "-v", "error", "-i", rawPath, "-frames:v", "1", outPath],
-    { stdout: "ignore", stderr: "pipe" }
-  );
-
-  let timedOut = false;
-  const timer = setTimeout(() => {
-    timedOut = true;
-    try {
-      proc.kill();
-    } catch {
-      // ignore kill errors
-    }
-  }, QQ_IMAGE_CONVERT_TIMEOUT_MS);
-
-  try {
-    const [stderr, exitCode] = await Promise.all([
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
-    if (timedOut) {
-      rmSync(outPath, { force: true });
-      throw new Error(`ffmpeg timed out converting QQ ${format} image`);
-    }
-    if (exitCode !== 0) {
-      rmSync(outPath, { force: true });
-      const detail = stderr.trim() || `exit code ${exitCode}`;
-      throw new Error(`ffmpeg failed converting QQ ${format} image: ${detail}`);
-    }
-    if (statSync(outPath).size === 0) {
-      rmSync(outPath, { force: true });
-      throw new Error(`ffmpeg produced empty PNG for QQ ${format} image`);
-    }
-    return outPath;
-  } catch (err) {
-    rmSync(outPath, { force: true });
-    throw err;
-  } finally {
-    clearTimeout(timer);
-    rmSync(rawPath, { force: true });
-  }
+  return saveNormalizedImage(bytes, { ...options, sourceLabel: "QQ" });
 }
 
 export async function downloadQQImage(rawUrl: string): Promise<string> {
