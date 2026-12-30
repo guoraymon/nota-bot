@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { AdminServer } from "./admin-server";
 import { OutboundDeliveryRegistry } from "./delivery";
+import { FavourStore } from "./favour/store";
 import { MemoryStore } from "./memory/store";
 import { Scheduler } from "./scheduler/scheduler";
 import { ScheduleStore } from "./scheduler/store";
@@ -200,6 +201,66 @@ describe("AdminServer", () => {
       expect(after.memories).toHaveLength(0);
     } finally {
       memoryStore.close();
+    }
+  });
+
+  test("serves favour list, manual update, validation, logs, and delete endpoints", async () => {
+    const reader = new SessionHistoryReader({ piSessionDir: piDir, claudeProjectDir: claudeDir });
+    const favourStore = new FavourStore({ dbPath: ":memory:" });
+    server = new AdminServer({ reader, favourStore, port: 0 });
+    const { url } = server.start();
+    try {
+      const badScoreRes = await fetch(`${url}/api/favours`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: "dingtalk", userId: "u1", score: 999 }),
+      });
+      expect(badScoreRes.status).toBe(400);
+
+      const badChannelRes = await fetch(`${url}/api/favours`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ channel: "slack", userId: "u1", score: 10 }),
+      });
+      expect(badChannelRes.status).toBe(400);
+
+      const setRes = await fetch(`${url}/api/favours`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channel: "dingtalk",
+          userId: "u1",
+          displayName: "测试用户",
+          score: -12,
+          reason: "手动调整",
+        }),
+      });
+      expect(setRes.status).toBe(200);
+      const setJson = (await setRes.json()) as { ok: boolean; entry: { score: number }; level: { name: string } };
+      expect(setJson.ok).toBe(true);
+      expect(setJson.entry.score).toBe(-12);
+      expect(setJson.level.name).toBe("反感");
+
+      const listRes = await fetch(`${url}/api/favours?channel=dingtalk&q=测试`);
+      expect(listRes.status).toBe(200);
+      const listJson = (await listRes.json()) as {
+        entries: Array<{ userId: string; score: number; level: { name: string } }>;
+        logs: Array<{ source: string; delta: number }>;
+      };
+      expect(listJson.entries).toHaveLength(1);
+      expect(listJson.entries[0]?.userId).toBe("u1");
+      expect(listJson.logs).toHaveLength(1);
+      expect(listJson.logs[0]?.source).toBe("admin");
+      expect(listJson.logs[0]?.delta).toBe(-12);
+
+      const delRes = await fetch(`${url}/api/favours/dingtalk/u1`, { method: "DELETE" });
+      expect(delRes.status).toBe(200);
+
+      const afterRes = await fetch(`${url}/api/favours`);
+      const afterJson = (await afterRes.json()) as { entries: Array<{ userId: string }> };
+      expect(afterJson.entries).toHaveLength(0);
+    } finally {
+      favourStore.close();
     }
   });
 });

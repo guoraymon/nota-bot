@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
 import { AdminServer } from "./src/admin-server";
+import { FavourStore } from "./src/favour/store";
 import type { AgentBridge } from "./src/agent-bridge";
 import { startQQChannel } from "./src/channels/qq";
 import { createChangelogTool } from "./src/changelog";
@@ -10,7 +11,6 @@ import { OutboundDeliveryRegistry } from "./src/delivery";
 import { startDingTalkBot } from "./src/dingtalk";
 import { FavourMiddleware } from "./src/favour/middleware";
 import { FAVOUR_SYSTEM_PROMPT } from "./src/favour/rules";
-import { FavourStore } from "./src/favour/store";
 import { HostToolServer, type McpToolDefinition } from "./src/mcp/host-tool-server";
 import { ScopedFsGuard } from "./src/mcp/scoped-fs";
 import { MemorySnapshotInjector } from "./src/memory/injector";
@@ -113,6 +113,7 @@ if (config.admin?.enabled) {
     scheduler,
     scheduleStore,
     memoryStore,
+    favourStore,
     host: config.admin.host,
     port: config.admin.port,
     token: config.admin.token,

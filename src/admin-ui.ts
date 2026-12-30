@@ -332,6 +332,7 @@ export function renderAdminUi(): string {
         <button class="tab-btn active" id="tabHistory">对话历史</button>
         <button class="tab-btn" id="tabSchedules">定时任务</button>
         <button class="tab-btn" id="tabMemories">记忆管理</button>
+        <button class="tab-btn" id="tabFavours">好感度</button>
       </div>
       <div class="stats" id="statsBar"></div>
     </div>
@@ -454,6 +455,41 @@ export function renderAdminUi(): string {
     </section>
   </main>
 
+  <main id="favoursView" style="display:none">
+    <aside class="sidebar">
+      <div class="filters">
+        <input id="favSearchInput" type="search" placeholder="搜索昵称或 userId..." />
+        <div class="filter-row">
+          <select id="favChannelSelect">
+            <option value="">全部渠道</option>
+            <option value="dingtalk">钉钉</option>
+            <option value="qq">QQ</option>
+            <option value="other">其他</option>
+          </select>
+        </div>
+      </div>
+      <div class="session-list" id="favList">
+        <div class="empty">暂无好感度记录</div>
+      </div>
+    </aside>
+
+    <section class="detail">
+      <div class="detail-header" id="favDetailHeader" style="display:none">
+        <div>
+          <div class="detail-title" id="favDetailTitle"></div>
+          <div class="detail-sub" id="favDetailSub"></div>
+        </div>
+        <div class="actions">
+          <button id="favResetBtn">重置为 0</button>
+          <button class="danger" id="favDeleteBtn">删除记录</button>
+        </div>
+      </div>
+      <div class="messages" id="favDetailPane">
+        <div class="empty">请从左侧选择成员查看与调整好感度</div>
+      </div>
+    </section>
+  </main>
+
   <div class="modal-backdrop" id="tokenModal">
     <div class="modal">
       <h3>需要访问口令</h3>
@@ -476,8 +512,13 @@ export function renderAdminUi(): string {
     let cachedJobs = [];
     let activeMemId = null;
     let cachedMemories = [];
+    let activeFavKey = null;
+    let cachedFavours = [];
+    let cachedFavLogs = [];
+    let favConfig = { min: -100, max: 100, initial: 0, levels: [] };
     let searchTimer = null;
     let memSearchTimer = null;
+    let favSearchTimer = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -842,14 +883,158 @@ export function renderAdminUi(): string {
         '</div>';
     }
 
+    function favourBadgeClass(entry) {
+      if (entry && entry.level && entry.level.cold) return "disabled";
+      if (entry && entry.score >= 30) return "active";
+      return "channel";
+    }
+
+    async function loadFavours() {
+      const params = new URLSearchParams();
+      const channel = $("favChannelSelect").value;
+      const q = $("favSearchInput").value.trim();
+      if (channel) params.set("channel", channel);
+      if (q) params.set("q", q);
+      params.set("logsLimit", "100");
+      const data = await apiFetch("/api/favours?" + params.toString());
+      cachedFavours = data.entries || [];
+      cachedFavLogs = data.logs || [];
+      favConfig = data.config || favConfig;
+      const listEl = $("favList");
+      if (cachedFavours.length === 0) {
+        listEl.innerHTML = '<div class="empty">暂无匹配的好感度记录</div>';
+        $("favDetailHeader").style.display = "none";
+        renderFavourLogsOverview();
+        return;
+      }
+      listEl.innerHTML = cachedFavours
+        .map((e) => {
+          const key = e.channel + "::" + e.userId;
+          const isActive = activeFavKey === key;
+          const title = e.displayName ? e.displayName + " (" + e.userId + ")" : e.userId;
+          return (
+            '<div class="session-item' + (isActive ? " active" : "") + '" data-fav-key="' + escapeHtml(key) + '">' +
+              '<div class="session-top">' +
+                '<div class="session-id" title="' + escapeHtml(title) + '">' + escapeHtml(e.displayName || e.userId) + '</div>' +
+                '<div class="badges">' +
+                  '<span class="badge ' + favourBadgeClass(e) + '">' + escapeHtml(e.level ? e.level.name : "") + ' ' + e.score + '</span>' +
+                  '<span class="badge channel">' + escapeHtml(CHANNEL_LABEL[e.channel] || e.channel) + '</span>' +
+                '</div>' +
+              '</div>' +
+              '<div class="session-preview">' + escapeHtml(e.lastReason || "暂无变动理由") + '</div>' +
+              '<div class="session-meta">' +
+                '<span>' + escapeHtml(e.userId) + '</span>' +
+                '<span>' + escapeHtml(formatTime(e.updatedAt)) + '</span>' +
+              '</div>' +
+            '</div>'
+          );
+        })
+        .join("");
+
+      listEl.querySelectorAll(".session-item").forEach((el) => {
+        el.addEventListener("click", () => {
+          selectFavour(el.getAttribute("data-fav-key"));
+        });
+      });
+
+      if (activeFavKey && cachedFavours.some((e) => (e.channel + "::" + e.userId) === activeFavKey)) {
+        selectFavour(activeFavKey);
+      } else {
+        activeFavKey = null;
+        $("favDetailHeader").style.display = "none";
+        renderFavourLogsOverview();
+      }
+    }
+
+    function renderFavourLogsHtml(logs) {
+      if (!logs || logs.length === 0) {
+        return '<div class="empty" style="padding:20px">暂无变动记录</div>';
+      }
+      return logs.map((l) => {
+        const sign = l.delta >= 0 ? "+" : "";
+        const badgeCls = l.delta < 0 ? "disabled" : l.delta > 0 ? "active" : "channel";
+        const name = l.displayName ? l.displayName + " (" + l.userId + ")" : l.userId;
+        return (
+          '<div class="run-item">' +
+            '<div class="run-top">' +
+              '<div><span class="badge ' + badgeCls + '">' + sign + l.delta + '</span> <span class="badge channel">' + escapeHtml(l.source) + '</span> ' + escapeHtml(name) + ' · ' + l.beforeScore + ' → ' + l.afterScore + '</div>' +
+              '<span style="color:var(--muted)">' + escapeHtml(formatTime(l.createdAt)) + '</span>' +
+            '</div>' +
+            (l.reason ? '<div style="font-size:12px;color:var(--muted)">' + escapeHtml(l.reason) + '</div>' : '') +
+          '</div>'
+        );
+      }).join("");
+    }
+
+    function renderFavourLogsOverview() {
+      $("favDetailPane").innerHTML =
+        '<div class="card">' +
+          '<div class="kv"><b>最近好感度变动日志</b></div>' +
+        '</div>' +
+        renderFavourLogsHtml(cachedFavLogs.slice(0, 30));
+    }
+
+    function selectFavour(key) {
+      activeFavKey = key;
+      const entry = cachedFavours.find((e) => (e.channel + "::" + e.userId) === key);
+      if (!entry) return;
+      document.querySelectorAll("#favList .session-item").forEach((el) => {
+        el.classList.toggle("active", el.getAttribute("data-fav-key") === key);
+      });
+      $("favDetailHeader").style.display = "flex";
+      $("favDetailTitle").textContent = (entry.displayName || entry.userId) + " · " + (entry.level ? entry.level.name : "") + " (" + entry.score + ")";
+      $("favDetailSub").textContent = [
+        CHANNEL_LABEL[entry.channel] || entry.channel,
+        "userId: " + entry.userId,
+        "更新于 " + formatTime(entry.updatedAt),
+      ].join(" · ");
+
+      const memberLogs = cachedFavLogs.filter((l) => l.channel === entry.channel && l.userId === entry.userId);
+      $("favDetailPane").innerHTML =
+        '<div class="card">' +
+          '<div class="kv"><b>当前态度</b>' + escapeHtml(entry.level ? entry.level.attitude : "") + '</div>' +
+          '<div class="kv"><b>最近原因</b>' + escapeHtml(entry.lastReason || "无") + '</div>' +
+          '<div class="filter-row" style="align-items:center;margin-top:6px">' +
+            '<input id="favScoreInput" type="number" min="' + favConfig.min + '" max="' + favConfig.max + '" value="' + entry.score + '" style="max-width:120px" />' +
+            '<input id="favReasonInput" type="text" placeholder="调整备注（可选）" />' +
+            '<button class="primary" id="favSaveBtn" style="white-space:nowrap">保存分数</button>' +
+          '</div>' +
+        '</div>' +
+        '<div style="font-size:13px;font-weight:600;color:var(--muted);padding:0 4px">该成员变动记录</div>' +
+        renderFavourLogsHtml(memberLogs);
+
+      $("favSaveBtn").addEventListener("click", async () => {
+        const score = Number($("favScoreInput").value);
+        if (!Number.isInteger(score) || score < favConfig.min || score > favConfig.max) {
+          alert("分数必须是 " + favConfig.min + " ~ " + favConfig.max + " 之间的整数");
+          return;
+        }
+        const reason = $("favReasonInput").value.trim();
+        await apiFetch("/api/favours", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            channel: entry.channel,
+            userId: entry.userId,
+            displayName: entry.displayName,
+            score,
+            reason: reason || "后台手动调整",
+          }),
+        });
+        await loadFavours();
+      });
+    }
+
     function switchTab(tab) {
       activeTab = tab;
       $("tabHistory").classList.toggle("active", tab === "history");
       $("tabSchedules").classList.toggle("active", tab === "schedules");
       $("tabMemories").classList.toggle("active", tab === "memories");
+      $("tabFavours").classList.toggle("active", tab === "favours");
       $("historyView").style.display = tab === "history" ? "grid" : "none";
       $("schedulesView").style.display = tab === "schedules" ? "grid" : "none";
       $("memoriesView").style.display = tab === "memories" ? "grid" : "none";
+      $("favoursView").style.display = tab === "favours" ? "grid" : "none";
       refreshAll();
     }
 
@@ -861,6 +1046,10 @@ export function renderAdminUi(): string {
         }
         if (activeTab === "memories") {
           await loadMemories();
+          return;
+        }
+        if (activeTab === "favours") {
+          await loadFavours();
           return;
         }
         await Promise.all([loadStats(), loadSessions()]);
@@ -877,6 +1066,40 @@ export function renderAdminUi(): string {
     $("tabHistory").addEventListener("click", () => switchTab("history"));
     $("tabSchedules").addEventListener("click", () => switchTab("schedules"));
     $("tabMemories").addEventListener("click", () => switchTab("memories"));
+    $("tabFavours").addEventListener("click", () => switchTab("favours"));
+    $("favChannelSelect").addEventListener("change", loadFavours);
+    $("favSearchInput").addEventListener("input", () => {
+      clearTimeout(favSearchTimer);
+      favSearchTimer = setTimeout(loadFavours, 200);
+    });
+    $("favResetBtn").addEventListener("click", async () => {
+      if (!activeFavKey) return;
+      const entry = cachedFavours.find((e) => (e.channel + "::" + e.userId) === activeFavKey);
+      if (!entry) return;
+      await apiFetch("/api/favours", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          channel: entry.channel,
+          userId: entry.userId,
+          displayName: entry.displayName,
+          score: 0,
+          reason: "后台重置为 0",
+        }),
+      });
+      await loadFavours();
+    });
+    $("favDeleteBtn").addEventListener("click", async () => {
+      if (!activeFavKey) return;
+      const entry = cachedFavours.find((e) => (e.channel + "::" + e.userId) === activeFavKey);
+      if (!entry) return;
+      if (!confirm("确认删除 " + (entry.displayName || entry.userId) + " 的好感度记录？")) return;
+      await apiFetch("/api/favours/" + encodeURIComponent(entry.channel) + "/" + encodeURIComponent(entry.userId), {
+        method: "DELETE",
+      });
+      activeFavKey = null;
+      await loadFavours();
+    });
     $("memScopeSelect").addEventListener("change", loadMemories);
     $("memSearchInput").addEventListener("input", () => {
       clearTimeout(memSearchTimer);

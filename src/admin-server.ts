@@ -1,5 +1,8 @@
 import { renderAdminUi } from "./admin-ui";
 import { formatDeliveryTargetSummary } from "./delivery";
+import { levelOf } from "./favour/rules";
+import type { FavourStore } from "./favour/store";
+import type { FavourChannel } from "./favour/types";
 import type { MemoryStore } from "./memory/store";
 import type { MemoryChannel, MemoryScope, MemoryTarget } from "./memory/types";
 import type { Scheduler } from "./scheduler/scheduler";
@@ -11,6 +14,7 @@ export interface AdminServerOptions {
   scheduler?: Scheduler;
   scheduleStore?: ScheduleStore;
   memoryStore?: MemoryStore;
+  favourStore?: FavourStore;
   host?: string;
   port?: number;
   token?: string;
@@ -22,6 +26,7 @@ const VALID_CHANNELS = new Set<HistoryChannel>(["qq", "dingtalk", "task", "other
 const VALID_MEMORY_SCOPES = new Set<MemoryScope["kind"]>(["public", "private", "conversation"]);
 const VALID_MEMORY_TARGETS = new Set<MemoryTarget>(["bot", "conversation", "self"]);
 const VALID_MEMORY_CHANNELS = new Set<MemoryChannel>(["qq", "dingtalk", "other"]);
+const VALID_FAVOUR_CHANNELS = new Set<FavourChannel>(["qq", "dingtalk", "other"]);
 
 function jsonResponse(data: unknown, status = 200): Response {
   return new Response(JSON.stringify(data), {
@@ -38,6 +43,7 @@ export class AdminServer {
   private readonly scheduler?: Scheduler;
   private readonly scheduleStore?: ScheduleStore;
   private readonly memoryStore?: MemoryStore;
+  private readonly favourStore?: FavourStore;
   private readonly host: string;
   private readonly port: number;
   private readonly token: string;
@@ -49,6 +55,7 @@ export class AdminServer {
     this.scheduler = options.scheduler;
     this.scheduleStore = options.scheduleStore;
     this.memoryStore = options.memoryStore;
+    this.favourStore = options.favourStore;
     this.host = options.host || "127.0.0.1";
     this.port = options.port ?? 3789;
     this.token = (options.token ?? "").trim();
@@ -123,6 +130,11 @@ export class AdminServer {
     // Long-term memory endpoints
     if (pathname === "/api/memories" || pathname.startsWith("/api/memories/")) {
       return await this.handleMemoryRequest(req, url, pathname);
+    }
+
+    // Member favour endpoints
+    if (pathname === "/api/favours" || pathname.startsWith("/api/favours/")) {
+      return await this.handleFavourRequest(req, url, pathname);
     }
 
     if (req.method !== "GET") {
@@ -358,6 +370,104 @@ export class AdminServer {
       const removed = this.memoryStore.revokeById(id);
       if (!removed) {
         return jsonResponse({ error: "Memory not found" }, 404);
+      }
+      return jsonResponse({ ok: true });
+    }
+
+    return jsonResponse({ error: "Not Found" }, 404);
+  }
+
+  private async handleFavourRequest(req: Request, url: URL, pathname: string): Promise<Response> {
+    if (!this.favourStore) {
+      return jsonResponse({ error: "Favour store not enabled" }, 404);
+    }
+
+    const levels = this.favourStore.options.levels;
+
+    if (pathname === "/api/favours") {
+      if (req.method === "GET") {
+        const channelParam = url.searchParams.get("channel") ?? undefined;
+        if (channelParam && !VALID_FAVOUR_CHANNELS.has(channelParam as FavourChannel)) {
+          return jsonResponse({ error: `Invalid channel: ${channelParam}` }, 400);
+        }
+        const channel = channelParam as FavourChannel | undefined;
+        const q = url.searchParams.get("q") ?? undefined;
+        const logsLimitParam = url.searchParams.get("logsLimit");
+        const logsLimit =
+          logsLimitParam !== null && Number.isFinite(Number(logsLimitParam))
+            ? Number(logsLimitParam)
+            : 50;
+        const entries = this.favourStore
+          .list({ channel, q })
+          .map((entry) => ({ ...entry, level: levelOf(entry.score, levels) }));
+        const logs = this.favourStore.listLogs({ channel, limit: logsLimit });
+        return jsonResponse({
+          config: {
+            min: this.favourStore.options.min,
+            max: this.favourStore.options.max,
+            initial: this.favourStore.options.initial,
+            levels,
+          },
+          entries,
+          logs,
+        });
+      }
+
+      if (req.method === "POST" || req.method === "PUT") {
+        let body: Record<string, unknown>;
+        try {
+          const parsed = await req.json();
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            return jsonResponse({ error: "Invalid JSON body" }, 400);
+          }
+          body = parsed as Record<string, unknown>;
+        } catch {
+          return jsonResponse({ error: "Invalid JSON body" }, 400);
+        }
+
+        const channelRaw = String(body.channel ?? "").trim();
+        if (!VALID_FAVOUR_CHANNELS.has(channelRaw as FavourChannel)) {
+          return jsonResponse({ error: `Invalid channel: ${channelRaw}` }, 400);
+        }
+        const userId = typeof body.userId === "string" ? body.userId.trim() : "";
+        if (!userId) {
+          return jsonResponse({ error: "userId is required" }, 400);
+        }
+        const score = typeof body.score === "number" ? body.score : Number.NaN;
+        const displayName = typeof body.displayName === "string" ? body.displayName : undefined;
+        const reason = typeof body.reason === "string" ? body.reason : undefined;
+
+        try {
+          const entry = this.favourStore.setManual(
+            { channel: channelRaw as FavourChannel, userId },
+            { score, displayName, reason }
+          );
+          return jsonResponse({ ok: true, entry, level: levelOf(entry.score, levels) });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          return jsonResponse({ error: message }, 400);
+        }
+      }
+
+      return jsonResponse({ error: "Method Not Allowed" }, 405);
+    }
+
+    const deleteMatch = pathname.match(/^\/api\/favours\/([^/]+)\/([^/]+)$/);
+    if (deleteMatch) {
+      if (req.method !== "DELETE") {
+        return jsonResponse({ error: "Method Not Allowed" }, 405);
+      }
+      const channelRaw = decodeURIComponent(deleteMatch[1]!);
+      const userId = decodeURIComponent(deleteMatch[2]!);
+      if (!VALID_FAVOUR_CHANNELS.has(channelRaw as FavourChannel)) {
+        return jsonResponse({ error: `Invalid channel: ${channelRaw}` }, 400);
+      }
+      const removed = this.favourStore.remove({
+        channel: channelRaw as FavourChannel,
+        userId,
+      });
+      if (!removed) {
+        return jsonResponse({ error: "Favour entry not found" }, 404);
       }
       return jsonResponse({ ok: true });
     }
