@@ -28,6 +28,15 @@ export interface OwnersConfig {
   qq?: string[];
 }
 
+export interface WebConfig {
+  enabled?: boolean;
+  model?: string;
+  timeoutMs?: number;
+  maxTurns?: number;
+  maxBudgetUsd?: number;
+  creationNotice?: string;
+}
+
 export interface AppConfig {
   agent: AgentType;
   taskAgent?: AgentType;
@@ -36,7 +45,10 @@ export interface AppConfig {
   channels: ChannelConfig[];
   owners?: OwnersConfig;
   pi?: Omit<PiBridgeOptions, "safety" | "mcpServer" | "workspacePrompt" | "contextFiles">;
-  claude?: Omit<ClaudeBridgeOptions, "safety" | "contextFiles" | "allowedPaths" | "workspacePrompt">;
+  claude?: Omit<ClaudeBridgeOptions, "safety" | "contextFiles" | "allowedPaths" | "workspacePrompt"> & {
+    creationNotice?: string;
+  };
+  web?: WebConfig;
   safety?: SafetyConfig;
   allowedPaths?: string[];
   admin?: AdminConfig;
@@ -104,6 +116,24 @@ export async function loadConfig(configPath = process.env.CONFIG_PATH ?? "./conf
       : undefined,
     pi: raw.pi,
     claude: raw.claude,
+    web:
+      raw.web && typeof raw.web === "object"
+        ? {
+            enabled: typeof raw.web.enabled === "boolean" ? raw.web.enabled : undefined,
+            model:
+              typeof raw.web.model === "string" && raw.web.model.trim()
+                ? raw.web.model.trim()
+                : undefined,
+            timeoutMs: typeof raw.web.timeoutMs === "number" ? raw.web.timeoutMs : undefined,
+            maxTurns: typeof raw.web.maxTurns === "number" ? raw.web.maxTurns : undefined,
+            maxBudgetUsd:
+              typeof raw.web.maxBudgetUsd === "number" ? raw.web.maxBudgetUsd : undefined,
+            creationNotice:
+              typeof raw.web.creationNotice === "string" && raw.web.creationNotice.trim()
+                ? raw.web.creationNotice.trim()
+                : undefined,
+          }
+        : undefined,
     safety: raw.safety,
     allowedPaths: raw.allowedPaths,
     admin: raw.admin

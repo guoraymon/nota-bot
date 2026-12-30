@@ -30,6 +30,7 @@ import {
   MEMORY_TOOLS_PROMPT,
   PI_TOOL_BOUNDARY_PROMPT,
   SCHEDULE_TOOLS_PROMPT,
+  WEB_TOOLS_PROMPT,
 } from "./src/prompts";
 import { SafetyGuard } from "./src/safety";
 import { Scheduler } from "./src/scheduler/scheduler";
@@ -48,6 +49,12 @@ import {
 } from "./src/tasks/code-review";
 import { createPromptTaskHandler } from "./src/tasks/prompt";
 import { createVideoTools, VIDEO_TOOLS_PROMPT, VideoCache } from "./src/media";
+import {
+  ClaudeWebProvider,
+  createWebResearchController,
+  createWebTools,
+  type WebResearchController,
+} from "./src/web";
 
 const config = await loadConfig();
 const enabledChannels = config.channels.filter((c) => c.enabled);
@@ -141,6 +148,7 @@ function wrapPiWithTools(
         sessionId,
         systemPromptFile: options?.systemPromptFile,
         onProgress: options?.onProgress,
+        onSubtaskNotice: options?.onSubtaskNotice,
         images: options?.images,
         memoryContext: memCtx,
         deliveryTarget: options?.actor?.deliveryTarget,
@@ -195,17 +203,50 @@ function createClaudeSubtaskBridge(allowedPaths: string[]): ClaudeBridge {
   });
 }
 
+function createOptionalWebBundle(defaultEnabled: boolean): {
+  tools: McpToolDefinition[];
+  controller?: WebResearchController;
+  prompt?: string;
+} {
+  const enabled = config.web?.enabled ?? defaultEnabled;
+  if (!enabled) {
+    return { tools: [] };
+  }
+  const provider = new ClaudeWebProvider({
+    bin: config.claude?.bin || process.env.CLAUDE_BIN,
+    cwd: config.claude?.cwd || process.env.CLAUDE_CWD,
+    model: config.web?.model ?? config.claude?.model ?? process.env.CLAUDE_MODEL,
+    timeoutMs: config.web?.timeoutMs,
+    maxTurns: config.web?.maxTurns,
+    maxBudgetUsd: config.web?.maxBudgetUsd,
+  });
+  const controller = createWebResearchController({
+    provider,
+    creationNotice: config.web?.creationNotice,
+  });
+  const scheduledTools = createWebTools({ provider, scopes: ["scheduled"] });
+  return {
+    tools: [...controller.tools, ...scheduledTools],
+    controller,
+    prompt: WEB_TOOLS_PROMPT,
+  };
+}
+
 if (config.agent === "pi" && config.taskAgent === "claude") {
   const allowedPaths = Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths]));
   const claude = createClaudeSubtaskBridge(allowedPaths);
   codeReviewClaude = claude;
 
-  const taskController = createTaskAgentController(claude);
+  const web = createOptionalWebBundle(true);
+  const taskController = createTaskAgentController(claude, {
+    creationNotice: config.claude?.creationNotice,
+  });
   const toolServer = new HostToolServer([
     ...taskController.tools,
     ...memoryTools,
     ...scheduleTools,
     ...videoTools.tools,
+    ...web.tools,
     changelogTool,
     ...(codeReviewTargets.length > 0
       ? [createCodeReviewTool({ agent: claude, targets: codeReviewTargets })]
@@ -213,6 +254,9 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   ]);
   const mcpEndpoint = toolServer.start();
   stoppers.push(() => toolServer.stop());
+  if (web.controller) {
+    console.log("Web research enabled (async ask_web_research + scheduled web_search/web_fetch)");
+  }
 
   const piMain = new PiBridge({
     bin: config.pi?.bin || process.env.PI_BIN,
@@ -233,21 +277,27 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       MEMORY_TOOLS_PROMPT,
       CHANGELOG_TOOL_PROMPT,
       VIDEO_TOOLS_PROMPT,
+      web.prompt,
       stickerPrompt
     ),
   });
   videoTools.attachVision((images, opts) => piMain.describeImages(images, opts));
   taskController.attachMain(piMain, toolServer);
+  web.controller?.attachMain(piMain, toolServer);
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
 
   dreamAgent = piMain;
   agent = wrapPiWithTools(piMain, toolServer, (sessionId, trimmed) => {
     if (trimmed === "/cancel" || trimmed === "/stop") {
-      const cancelled = taskController.cancel(sessionId);
-      return cancelled ? "已中断当前后台查询任务。" : "当前没有正在运行的后台查询任务。";
+      const cancelledCode = taskController.cancel(sessionId);
+      const cancelledWeb = web.controller?.cancel(sessionId) ?? false;
+      return cancelledCode || cancelledWeb
+        ? "已中断当前后台任务。"
+        : "当前没有正在运行的后台任务。";
     }
     if (trimmed === "/reset" || trimmed === "/new") {
       taskController.reset(sessionId);
+      web.controller?.reset(sessionId);
     }
     return undefined;
   });
@@ -286,10 +336,12 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths]))
     );
   }
+  const web = createOptionalWebBundle(false);
   const tools: McpToolDefinition[] = [
     ...memoryTools,
     ...scheduleTools,
     ...videoTools.tools,
+    ...web.tools,
     changelogTool,
     ...(codeReviewClaude && codeReviewTargets.length > 0
       ? [createCodeReviewTool({ agent: codeReviewClaude, targets: codeReviewTargets })]
@@ -305,6 +357,9 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   const mcpEndpoint = toolServer.start();
   stoppers.push(() => toolServer.stop());
   console.log(`Host MCP started at ${mcpEndpoint.url} (${tools.length} tool(s))`);
+  if (web.controller) {
+    console.log("Web research enabled (async ask_web_research + scheduled web_search/web_fetch)");
+  }
 
   const piMain = new PiBridge({
     bin: config.pi?.bin || process.env.PI_BIN,
@@ -326,13 +381,32 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       MEMORY_TOOLS_PROMPT,
       CHANGELOG_TOOL_PROMPT,
       VIDEO_TOOLS_PROMPT,
+      web.prompt,
       stickerPrompt
     ),
   });
   videoTools.attachVision((images, opts) => piMain.describeImages(images, opts));
+  web.controller?.attachMain(piMain, toolServer);
   dreamAgent = piMain;
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
-  agent = wrapPiWithTools(piMain, toolServer);
+  agent = wrapPiWithTools(
+    piMain,
+    toolServer,
+    web.controller
+      ? (sessionId, trimmed) => {
+          if (trimmed === "/cancel" || trimmed === "/stop") {
+            const cancelled = web.controller!.cancel(sessionId);
+            return cancelled
+              ? "已中断当前后台联网查询任务。"
+              : "当前没有正在运行的后台联网查询任务。";
+          }
+          if (trimmed === "/reset" || trimmed === "/new") {
+            web.controller!.reset(sessionId);
+          }
+          return undefined;
+        }
+      : undefined
+  );
   console.log("Using PiBridge");
 }
 

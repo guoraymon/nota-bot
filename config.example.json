@@ -32,7 +32,14 @@
   "claude": {
     "cwd": ".",
     "timeoutMs": 600000,
-    "maxTurns": 30
+    "maxTurns": 30,
+    "creationNotice": ""
+  },
+  "web": {
+    "enabled": true,
+    "timeoutMs": 120000,
+    "maxTurns": 6,
+    "creationNotice": "[后台联网助手已上线]"
   },
   "safety": {
     "enabled": true,
