@@ -234,7 +234,9 @@ describe("ClaudeBridge TaskExecutionError classification", () => {
     const addDirIdx = parsed.args.indexOf("--add-dir");
     expect(addDirIdx).toBeGreaterThanOrEqual(0);
     expect(parsed.args[addDirIdx + 1]).toBe(dirname(resolve(imgPath)));
-    expect(parsed.stdin).toContain("如与当前排查有关请使用 Read 工具查看原图细节后再回答（若包含无关表情包请忽略）");
+    expect(parsed.stdin).toContain(
+      "优先依据问题描述中的文字线索排查；仅当文字线索不足、需要核对界面细节/报错原文/关键数值时再使用 Read 工具查看原图（若包含无关表情包请忽略）"
+    );
     expect(parsed.stdin).toContain(resolve(imgPath));
   });
 
@@ -333,8 +335,35 @@ describe("ClaudeBridge lean startup flags", () => {
     expect(toolsIdx).toBeGreaterThanOrEqual(0);
     expect(bareArgs[toolsIdx + 1]).toBe("");
     expect(defaultArgs[defaultArgs.indexOf("--output-format") + 1]).toBe("json");
+    expect(defaultArgs[defaultArgs.indexOf("--effort") + 1]).toBe("medium");
     expect(defaultArgs).not.toContain("--max-budget-usd");
     expect(bareArgs[bareArgs.indexOf("--output-format") + 1]).toBe("json");
+    expect(bareArgs).not.toContain("--effort");
+  });
+
+  it("passes configured --effort for normal calls and omits it in bare mode", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-effort-args",
+      `process.stdout.write(JSON.stringify(process.argv.slice(2)));\n`
+    );
+    const bridge = new ClaudeBridge({
+      bin: fakeBin,
+      cwd: dir,
+      timeoutMs: 10_000,
+      effort: "high",
+    });
+
+    const args = JSON.parse(await bridge.ask("s-effort-args", "check")) as string[];
+    const idx = args.indexOf("--effort");
+    expect(idx).toBeGreaterThanOrEqual(0);
+    expect(args[idx + 1]).toBe("high");
+
+    const bareArgs = JSON.parse(
+      await bridge.ask("s-effort-bare", "judge", { bare: true })
+    ) as string[];
+    expect(bareArgs).not.toContain("--effort");
   });
 
   it("passes --max-budget-usd only when configured and not in bare mode", async () => {

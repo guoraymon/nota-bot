@@ -12,10 +12,13 @@ import {
 import { formatStoryboardImageItem } from "./media/prompts";
 import type { SafetyGuard } from "./safety";
 
+export type ClaudeEffortLevel = "low" | "medium" | "high" | "xhigh" | "max";
+
 export interface ClaudeBridgeOptions {
   bin?: string;
   cwd?: string;
   model?: string;
+  effort?: ClaudeEffortLevel;
   systemPromptFile?: string;
   contextFiles?: string[];
   allowedPaths?: string[];
@@ -156,6 +159,7 @@ export class ClaudeBridge implements AgentBridge {
   private readonly bin: string;
   private readonly cwd: string;
   private readonly model?: string;
+  private readonly effort: ClaudeEffortLevel;
   private readonly defaultPersonaFile?: string;
   private readonly contextFiles: readonly string[];
   private readonly allowedPaths: readonly string[];
@@ -176,6 +180,7 @@ export class ClaudeBridge implements AgentBridge {
     this.bin = options.bin ?? Bun.which("claude") ?? "claude";
     this.cwd = resolve(options.cwd ?? process.cwd());
     this.model = options.model;
+    this.effort = options.effort ?? "medium";
     this.defaultPersonaFile = options.systemPromptFile;
     this.contextFiles = options.contextFiles ?? [];
     this.allowedPaths = (options.allowedPaths ?? []).map((p) => resolve(p));
@@ -389,6 +394,7 @@ export class ClaudeBridge implements AgentBridge {
     if (options.bare) {
       args.push("--max-turns", "1");
     } else {
+      args.push("--effort", this.effort);
       if (this.maxTurns) {
         args.push("--max-turns", String(this.maxTurns));
       }
@@ -442,7 +448,7 @@ export class ClaudeBridge implements AgentBridge {
 
     const effectivePrompt =
       images.length > 0
-        ? `[用户附带了以下图片，如与当前排查有关请使用 Read 工具查看原图细节后再回答（若包含无关表情包请忽略）：\n${images
+        ? `[用户附带了以下图片，优先依据问题描述中的文字线索排查；仅当文字线索不足、需要核对界面细节/报错原文/关键数值时再使用 Read 工具查看原图（若包含无关表情包请忽略）：\n${images
             .map((p) => formatStoryboardImageItem(p))
             .join("\n")}\n]\n\n${prompt}`
         : prompt;
