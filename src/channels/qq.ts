@@ -59,6 +59,13 @@ export interface QQChannelOptions {
   triggerNames?: readonly string[];
   debounceMs?: number;
   sessionDir?: string;
+  onGroupAmbientMessage?: (entry: {
+    sessionId: string;
+    speakerId: string;
+    speakerName: string;
+    text: string;
+    timestamp: number;
+  }) => void;
 }
 
 export interface QQChannelHandle {
@@ -843,6 +850,15 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
         groupScheduler.cancel(sessionId);
       }
       if (decision.action === "skip" || decision.action === "pause") {
+        if (!QQ_ALL_COMMANDS.has(rawContent) && parsed.historySummary.trim()) {
+          options.onGroupAmbientMessage?.({
+            sessionId,
+            speakerId: msg.author.id,
+            speakerName: senderName,
+            text: parsed.historySummary,
+            timestamp: msgTimestamp,
+          });
+        }
         logger.log({
           type: "interject_decision",
           label,
@@ -862,6 +878,15 @@ export async function startQQChannel(options: QQChannelOptions): Promise<QQChann
       }
       if (decision.action === "trigger_followup" || decision.action === "trigger_ambient") {
         if (groupScheduler.isBusy(sessionId)) {
+          if (!QQ_ALL_COMMANDS.has(rawContent) && parsed.historySummary.trim()) {
+            options.onGroupAmbientMessage?.({
+              sessionId,
+              speakerId: msg.author.id,
+              speakerName: senderName,
+              text: parsed.historySummary,
+              timestamp: msgTimestamp,
+            });
+          }
           logger.log({
             type: "interject_decision",
             label,

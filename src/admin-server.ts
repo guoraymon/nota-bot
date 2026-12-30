@@ -3,6 +3,7 @@ import { formatDeliveryTargetSummary } from "./delivery";
 import { levelOf } from "./favour/rules";
 import type { FavourStore } from "./favour/store";
 import type { FavourChannel } from "./favour/types";
+import type { MemoryConsolidator } from "./memory/consolidator";
 import type { MemoryStore } from "./memory/store";
 import type { MemoryChannel, MemoryScope, MemoryTarget } from "./memory/types";
 import type { Scheduler } from "./scheduler/scheduler";
@@ -14,6 +15,7 @@ export interface AdminServerOptions {
   scheduler?: Scheduler;
   scheduleStore?: ScheduleStore;
   memoryStore?: MemoryStore;
+  memoryConsolidator?: MemoryConsolidator;
   favourStore?: FavourStore;
   host?: string;
   port?: number;
@@ -43,6 +45,7 @@ export class AdminServer {
   private readonly scheduler?: Scheduler;
   private readonly scheduleStore?: ScheduleStore;
   private readonly memoryStore?: MemoryStore;
+  private readonly memoryConsolidator?: MemoryConsolidator;
   private readonly favourStore?: FavourStore;
   private readonly host: string;
   private readonly port: number;
@@ -55,6 +58,7 @@ export class AdminServer {
     this.scheduler = options.scheduler;
     this.scheduleStore = options.scheduleStore;
     this.memoryStore = options.memoryStore;
+    this.memoryConsolidator = options.memoryConsolidator;
     this.favourStore = options.favourStore;
     this.host = options.host || "127.0.0.1";
     this.port = options.port ?? 3789;
@@ -359,6 +363,44 @@ export class AdminServer {
       }
 
       return jsonResponse({ error: "Method Not Allowed" }, 405);
+    }
+
+    if (pathname === "/api/memories/dreams") {
+      if (req.method !== "GET") {
+        return jsonResponse({ error: "Method Not Allowed" }, 405);
+      }
+      const sessionId = url.searchParams.get("sessionId") || undefined;
+      const limitParam = url.searchParams.get("limit");
+      const limit =
+        limitParam !== null && Number.isFinite(Number(limitParam)) ? Number(limitParam) : 30;
+      return jsonResponse({
+        runs: this.memoryStore.listDreamRuns({ sessionId, limit }),
+        episodes: this.memoryStore.listEpisodes({ sessionId, limit }),
+        pending: this.memoryStore.listPendingTurnSessions(),
+      });
+    }
+
+    if (pathname === "/api/memories/dream") {
+      if (req.method !== "POST") {
+        return jsonResponse({ error: "Method Not Allowed" }, 405);
+      }
+      if (!this.memoryConsolidator) {
+        return jsonResponse({ error: "Memory consolidator not enabled" }, 404);
+      }
+      let sessionId: string | undefined;
+      try {
+        const text = await req.text();
+        if (text.trim()) {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          if (typeof parsed.sessionId === "string" && parsed.sessionId.trim()) {
+            sessionId = parsed.sessionId.trim();
+          }
+        }
+      } catch {
+        return jsonResponse({ error: "Invalid JSON body" }, 400);
+      }
+      const runs = await this.memoryConsolidator.triggerNow(sessionId);
+      return jsonResponse({ ok: true, runs });
     }
 
     const deleteMatch = pathname.match(/^\/api\/memories\/([^/]+)$/);

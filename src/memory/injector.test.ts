@@ -62,6 +62,33 @@ describe("MemorySnapshotInjector", () => {
         actor: { channel: "dingtalk", isGroup: false, userId: "u1" },
       });
       expect(received[5]).toContain("偏好简短直接的技术答复");
+
+      // Episode summary is injected as handover on first turn of a new/reset session only.
+      const t1 = store.appendTurn({
+        sessionId: "dingtalk-c2c-u1",
+        channel: "dingtalk",
+        isGroup: false,
+        speakerId: "u1",
+        userText: "上周讨论了网关超时",
+      })!;
+      store.applyConsolidation({
+        sessionId: "dingtalk-c2c-u1",
+        channel: "dingtalk",
+        isGroup: false,
+        turns: [t1],
+        operations: [],
+        summary: "上一轮讨论了支付网关超时排查，待补日志。",
+      });
+      await wrapped.ask("dingtalk-c2c-u1", "/new");
+      await wrapped.ask("dingtalk-c2c-u1", "继续", {
+        actor: { channel: "dingtalk", isGroup: false, userId: "u1" },
+      });
+      expect(received[7]).toContain("上一段对话摘要");
+      expect(received[7]).toContain("支付网关超时排查");
+      await wrapped.ask("dingtalk-c2c-u1", "下一句", {
+        actor: { channel: "dingtalk", isGroup: false, userId: "u1" },
+      });
+      expect(received[8]).toBe("下一句");
     } finally {
       store.close();
     }

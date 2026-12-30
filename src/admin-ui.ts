@@ -420,6 +420,11 @@ export function renderAdminUi(): string {
             <option value="private">私聊 (private)</option>
           </select>
         </div>
+        <div class="filter-row" style="align-items:center;justify-content:space-between;gap:6px">
+          <button id="memDreamNowBtn" style="flex:1">立即沉淀</button>
+          <button id="memDreamViewBtn" style="flex:1">沉淀记录与摘要</button>
+        </div>
+        <div id="memDreamPendingMeta" style="font-size:12px;color:var(--muted)"></div>
         <details class="tool-box" id="memAddBox">
           <summary>新增记忆</summary>
           <div style="display:flex;flex-direction:column;gap:8px;margin-top:8px">
@@ -817,6 +822,7 @@ export function renderAdminUi(): string {
       if (scope) params.set("scope", scope);
       const data = await apiFetch("/api/memories?" + params.toString());
       cachedMemories = data.memories || [];
+      void refreshDreamPendingMeta();
       const listEl = $("memList");
       if (cachedMemories.length === 0) {
         listEl.innerHTML = '<div class="empty">没有匹配的记忆记录</div>';
@@ -833,6 +839,7 @@ export function renderAdminUi(): string {
                 '<div class="session-id">' + escapeHtml(m.id) + '</div>' +
                 '<div class="badges">' +
                   '<span class="badge channel">' + escapeHtml(m.scope.kind) + '</span>' +
+                  '<span class="badge ' + (m.source && m.source.via === "dream" ? "active" : "pi") + '">' + escapeHtml(m.source ? m.source.via : "tool") + '</span>' +
                   '<span class="badge ' + (m.trust === "owner" ? "active" : "pi") + '">' + escapeHtml(m.trust) + '</span>' +
                 '</div>' +
               '</div>' +
@@ -865,6 +872,7 @@ export function renderAdminUi(): string {
         el.classList.toggle("active", el.getAttribute("data-mem-id") === id);
       });
       $("memDetailHeader").style.display = "flex";
+      $("memDeleteBtn").style.display = "inline-flex";
       $("memDetailTitle").textContent = m.id;
       $("memDetailSub").textContent = [
         "范围: " + formatMemScope(m.scope),
@@ -881,6 +889,133 @@ export function renderAdminUi(): string {
           '<div class="kv"><b>创建时间</b>' + escapeHtml(formatTime(m.createdAt)) + '</div>' +
           (m.lastUsedAt ? '<div class="kv"><b>最近使用</b>' + escapeHtml(formatTime(m.lastUsedAt)) + '</div>' : '') +
         '</div>';
+    }
+
+    async function refreshDreamPendingMeta() {
+      const metaEl = $("memDreamPendingMeta");
+      if (!metaEl) return;
+      try {
+        const data = await apiFetch("/api/memories/dreams?limit=1");
+        const pending = data.pending || [];
+        const totalTurns = pending.reduce((sum, p) => sum + (p.pendingCount || 0), 0);
+        metaEl.textContent = pending.length > 0
+          ? "待沉淀: " + pending.length + " 个会话 · " + totalTurns + " 条素材"
+          : "当前无待沉淀素材";
+      } catch {
+        metaEl.textContent = "";
+      }
+    }
+
+    async function triggerDreamRun(sessionId) {
+      const btn = $("memDreamNowBtn");
+      const oldText = btn.textContent;
+      btn.disabled = true;
+      btn.textContent = "沉淀中...";
+      try {
+        const res = await apiFetch("/api/memories/dream", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(sessionId ? { sessionId } : {}),
+        });
+        const runs = res.runs || [];
+        await loadMemories();
+        await loadDreamOverview();
+        if (runs.length === 0) {
+          alert("当前没有可沉淀的新素材。");
+        }
+      } catch (err) {
+        alert("沉淀失败：" + (err && err.message ? err.message : String(err)));
+      } finally {
+        btn.disabled = false;
+        btn.textContent = oldText;
+      }
+    }
+
+    async function loadDreamOverview() {
+      activeMemId = null;
+      document.querySelectorAll("#memList .session-item").forEach((el) => el.classList.remove("active"));
+      $("memDetailHeader").style.display = "flex";
+      $("memDetailTitle").textContent = "记忆沉淀记录与阶段摘要";
+      $("memDetailSub").textContent = "空闲 30 分钟或积满 50 条素材 / 20k 字自动触发";
+      $("memDeleteBtn").style.display = "none";
+      const pane = $("memDetailPane");
+      pane.innerHTML = '<div class="empty">加载中...</div>';
+      try {
+        const data = await apiFetch("/api/memories/dreams?limit=30");
+        const pending = data.pending || [];
+        const episodes = data.episodes || [];
+        const runs = data.runs || [];
+        const parts = [];
+
+        parts.push('<div class="card">');
+        parts.push('<div class="kv"><b>待沉淀会话 (' + pending.length + ')</b></div>');
+        if (pending.length === 0) {
+          parts.push('<div style="color:var(--muted);font-size:13px">暂无待沉淀素材</div>');
+        } else {
+          for (const p of pending) {
+            parts.push(
+              '<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-top:1px solid var(--border);gap:8px">' +
+                '<div style="min-width:0">' +
+                  '<div style="font-weight:600;font-size:13px;word-break:break-all">' + escapeHtml(p.sessionId) + '</div>' +
+                  '<div style="font-size:12px;color:var(--muted)">待处理 ' + escapeHtml(p.pendingCount) + ' 条 · ' + escapeHtml(p.pendingChars) + ' 字 · 水位 #' + escapeHtml(p.watermark) + ' · 最近 ' + escapeHtml(formatTime(p.lastTurnAt)) + '</div>' +
+                '</div>' +
+                '<button class="dream-session-btn" data-session-id="' + escapeHtml(p.sessionId) + '">沉淀</button>' +
+              '</div>'
+            );
+          }
+        }
+        parts.push('</div>');
+
+        parts.push('<div class="card">');
+        parts.push('<div class="kv"><b>最近阶段摘要 (' + episodes.length + ')</b></div>');
+        if (episodes.length === 0) {
+          parts.push('<div style="color:var(--muted);font-size:13px">暂无阶段摘要</div>');
+        } else {
+          for (const ep of episodes) {
+            parts.push(
+              '<div style="padding:8px 0;border-top:1px solid var(--border)">' +
+                '<div style="font-size:12px;color:var(--muted);margin-bottom:4px">' +
+                  escapeHtml(ep.sessionId) + ' · #' + escapeHtml(ep.fromTurnId) + '~#' + escapeHtml(ep.toTurnId) + ' · ' + escapeHtml(formatTime(ep.createdAt)) +
+                '</div>' +
+                '<div style="font-size:13px;line-height:1.6;white-space:pre-wrap">' + escapeHtml(ep.summary) + '</div>' +
+              '</div>'
+            );
+          }
+        }
+        parts.push('</div>');
+
+        parts.push('<div class="card">');
+        parts.push('<div class="kv"><b>运行记录 (' + runs.length + ')</b></div>');
+        if (runs.length === 0) {
+          parts.push('<div style="color:var(--muted);font-size:13px">暂无运行记录</div>');
+        } else {
+          for (const r of runs) {
+            const badgeCls = r.status === "succeeded" ? "active" : r.status === "failed" ? "disabled" : "channel";
+            parts.push(
+              '<div style="padding:8px 0;border-top:1px solid var(--border)">' +
+                '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:4px">' +
+                  '<div style="font-weight:600;font-size:13px;word-break:break-all">' + escapeHtml(r.sessionId) + ' (#' + escapeHtml(r.fromTurnId) + '~#' + escapeHtml(r.toTurnId) + ')</div>' +
+                  '<span class="badge ' + badgeCls + '">' + escapeHtml(r.status) + '</span>' +
+                '</div>' +
+                '<div style="font-size:12px;color:var(--muted)">生效 ' + escapeHtml(r.appliedCount) + ' · 跳过 ' + escapeHtml(r.skippedCount) + ' · ' + escapeHtml(formatTime(r.startedAt)) + '</div>' +
+                (r.error ? '<div style="font-size:12px;color:#b91c1c;margin-top:4px;white-space:pre-wrap">' + escapeHtml(r.error) + '</div>' : '') +
+                (r.skippedReasons && r.skippedReasons.length ? '<div style="font-size:12px;color:var(--muted);margin-top:4px;white-space:pre-wrap">跳过原因：' + escapeHtml(r.skippedReasons.join("；")) + '</div>' : '') +
+                (r.summary ? '<div style="font-size:13px;margin-top:4px;white-space:pre-wrap;line-height:1.5">' + escapeHtml(r.summary) + '</div>' : '') +
+              '</div>'
+            );
+          }
+        }
+        parts.push('</div>');
+
+        pane.innerHTML = parts.join("");
+        pane.querySelectorAll(".dream-session-btn").forEach((el) => {
+          el.addEventListener("click", () => {
+            void triggerDreamRun(el.getAttribute("data-session-id"));
+          });
+        });
+      } catch (err) {
+        pane.innerHTML = '<div class="empty">加载失败：' + escapeHtml(err && err.message ? err.message : String(err)) + '</div>';
+      }
     }
 
     function favourBadgeClass(entry) {
@@ -1140,6 +1275,12 @@ export function renderAdminUi(): string {
       await apiFetch("/api/memories/" + encodeURIComponent(activeMemId), { method: "DELETE" });
       activeMemId = null;
       await loadMemories();
+    });
+    $("memDreamNowBtn").addEventListener("click", () => {
+      void triggerDreamRun();
+    });
+    $("memDreamViewBtn").addEventListener("click", () => {
+      void loadDreamOverview();
     });
     $("jobRunBtn").addEventListener("click", async () => {
       if (!activeJobId) return;

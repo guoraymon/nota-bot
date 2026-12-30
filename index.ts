@@ -13,7 +13,9 @@ import { FavourMiddleware } from "./src/favour/middleware";
 import { FAVOUR_SYSTEM_PROMPT } from "./src/favour/rules";
 import { HostToolServer, type McpToolDefinition } from "./src/mcp/host-tool-server";
 import { ScopedFsGuard } from "./src/mcp/scoped-fs";
+import { MemoryConsolidator } from "./src/memory/consolidator";
 import { MemorySnapshotInjector } from "./src/memory/injector";
+import { MemoryTurnRecorder } from "./src/memory/recorder";
 import { MemoryStore } from "./src/memory/store";
 import { createMemoryTools, inferMemoryContext } from "./src/memory/tools";
 import { resolvePersona } from "./src/persona";
@@ -98,30 +100,10 @@ const favourStore = new FavourStore();
 stoppers.push(() => favourStore.close());
 const favourMiddleware = new FavourMiddleware({ store: favourStore });
 const memoryInjector = new MemorySnapshotInjector({ store: memoryStore });
+const memoryTurnRecorder = new MemoryTurnRecorder({ store: memoryStore });
 const memoryTools = createMemoryTools(memoryStore, () => undefined);
 const scheduleTools = createScheduleTools({ store: scheduleStore, scheduler, safety });
 const changelogTool = createChangelogTool();
-
-if (config.admin?.enabled) {
-  const historyReader = new SessionHistoryReader({
-    piCwd: config.pi?.cwd || process.env.PI_CWD,
-    piSessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
-    claudeCwd: config.claude?.cwd || process.env.CLAUDE_CWD,
-  });
-  const adminServer = new AdminServer({
-    reader: historyReader,
-    scheduler,
-    scheduleStore,
-    memoryStore,
-    favourStore,
-    host: config.admin.host,
-    port: config.admin.port,
-    token: config.admin.token,
-  });
-  const { url } = adminServer.start();
-  stoppers.push(() => adminServer.stop());
-  console.log(`Admin server listening on ${url}${config.admin.token ? " (token auth enabled)" : ""}`);
-}
 
 function wrapPiWithTools(
   piMain: PiBridge,
@@ -179,6 +161,7 @@ for (const s of config.schedules ?? []) {
 }
 
 let agent: AgentBridge;
+let dreamAgent: AgentBridge;
 let codeReviewClaude: ClaudeBridge | undefined;
 const codeReviewRepoPaths = codeReviewTargets.map((t) => t.config.repoPath);
 
@@ -243,6 +226,7 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   taskController.attachMain(piMain, toolServer);
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
 
+  dreamAgent = piMain;
   agent = wrapPiWithTools(piMain, toolServer, (sessionId, trimmed) => {
     if (trimmed === "/cancel" || trimmed === "/stop") {
       const cancelled = taskController.cancel(sessionId);
@@ -277,7 +261,8 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       allowedPaths.length > 0 ? CLAUDE_TOOL_BOUNDARY_PROMPT : undefined
     ),
   });
-  agent = claudeMain;
+  dreamAgent = claudeMain;
+  agent = memoryInjector.wrap(claudeMain);
   codeReviewClaude = claudeMain;
   scheduler.registerHandler(createPromptTaskHandler({ agent: claudeMain, safety }));
   console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
@@ -328,12 +313,43 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
       stickerPrompt
     ),
   });
+  dreamAgent = piMain;
   scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
   agent = wrapPiWithTools(piMain, toolServer);
   console.log("Using PiBridge");
 }
 
-agent = favourMiddleware.wrap(agent);
+agent = memoryTurnRecorder.wrap(favourMiddleware.wrap(agent));
+
+const memoryConsolidator = new MemoryConsolidator({
+  store: memoryStore,
+  agent: dreamAgent,
+});
+memoryConsolidator.start();
+stoppers.push(() => memoryConsolidator.stop());
+console.log("Memory consolidator started.");
+
+if (config.admin?.enabled) {
+  const historyReader = new SessionHistoryReader({
+    piCwd: config.pi?.cwd || process.env.PI_CWD,
+    piSessionDir: config.pi?.sessionDir || process.env.PI_SESSION_DIR,
+    claudeCwd: config.claude?.cwd || process.env.CLAUDE_CWD,
+  });
+  const adminServer = new AdminServer({
+    reader: historyReader,
+    scheduler,
+    scheduleStore,
+    memoryStore,
+    memoryConsolidator,
+    favourStore,
+    host: config.admin.host,
+    port: config.admin.port,
+    token: config.admin.token,
+  });
+  const { url } = adminServer.start();
+  stoppers.push(() => adminServer.stop());
+  console.log(`Admin server listening on ${url}${config.admin.token ? " (token auth enabled)" : ""}`);
+}
 
 for (const [idx, channel] of enabledChannels.entries()) {
   const label = channel.name ?? `${channel.type}#${idx + 1}`;
@@ -357,6 +373,22 @@ for (const [idx, channel] of enabledChannels.entries()) {
       stickers,
       ownerIds: config.owners?.qq,
       triggerNames,
+      onGroupAmbientMessage: (entry) => {
+        try {
+          memoryStore.appendTurn({
+            sessionId: entry.sessionId,
+            channel: "qq",
+            isGroup: true,
+            kind: "ambient",
+            speakerId: entry.speakerId,
+            speakerName: entry.speakerName,
+            userText: entry.text,
+            createdAt: entry.timestamp,
+          });
+        } catch (err) {
+          console.warn(`[MemoryRecorder] failed to record ambient message for ${entry.sessionId}:`, err);
+        }
+      },
     });
     deliveryRegistry.register("qq", label, {
       send: (target, content) =>

@@ -1,5 +1,5 @@
 import type { AgentAskOptions, AgentBridge } from "../agent-bridge";
-import { renderMemoryBlock } from "./rules";
+import { renderHandoverBlock, renderMemoryBlock } from "./rules";
 import type { MemoryStore } from "./store";
 import { inferMemoryContext } from "./tools";
 
@@ -44,16 +44,18 @@ export class MemorySnapshotInjector {
 
     const memCtx = inferMemoryContext(sessionId, options?.actor);
     const facts = this.store.listVisible(memCtx.view, this.limit);
-    const block = renderMemoryBlock(facts, this.maxChars);
+    const memoryBlock = renderMemoryBlock(facts, this.maxChars);
+    const handoverBlock = renderHandoverBlock(this.store.getLatestEpisode(sessionId));
+    const blocks = [memoryBlock, handoverBlock].filter((b): b is string => Boolean(b));
     const markInjected = () => {
       this.injectedSessions.add(sessionId);
     };
 
-    if (!block) {
+    if (blocks.length === 0) {
       return { prompt, markInjected };
     }
     return {
-      prompt: `${block}\n\n${prompt}`,
+      prompt: `${blocks.join("\n\n")}\n\n${prompt}`,
       markInjected,
     };
   }
