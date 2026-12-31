@@ -693,4 +693,19 @@ describe("ClaudeBridge sandbox cwd isolation", () => {
     expect(settings.permissions.deny).toContain("Edit");
     expect(settings.permissions.deny).toContain("Write");
   });
+
+  it("defaults --max-turns to 60", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-default-max-turns",
+      `process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(process.argv.slice(2)) }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+    const args = JSON.parse(await bridge.ask("s-default-max-turns", "hello")) as string[];
+
+    const maxTurnsIdx = args.indexOf("--max-turns");
+    expect(maxTurnsIdx).toBeGreaterThanOrEqual(0);
+    expect(args[maxTurnsIdx + 1]).toBe("60");
+  });
 });

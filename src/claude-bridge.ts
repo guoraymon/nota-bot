@@ -198,7 +198,7 @@ export class ClaudeBridge implements AgentBridge {
     this.allowedTools = options.allowedTools ?? [...DEFAULT_ALLOWED_TOOLS];
     this.denyPatterns = options.denyPatterns ?? [];
     this.timeoutMs = options.timeoutMs === undefined ? 600_000 : options.timeoutMs > 0 ? options.timeoutMs : undefined;
-    this.maxTurns = options.maxTurns === undefined ? 30 : options.maxTurns > 0 ? options.maxTurns : undefined;
+    this.maxTurns = options.maxTurns === undefined ? 60 : options.maxTurns > 0 ? options.maxTurns : undefined;
     this.maxBudgetUsd =
       options.maxBudgetUsd !== undefined && options.maxBudgetUsd > 0
         ? options.maxBudgetUsd

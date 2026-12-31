@@ -32,7 +32,7 @@
   "claude": {
     "cwd": ".",
     "timeoutMs": 600000,
-    "maxTurns": 30,
+    "maxTurns": 60,
     "creationNotice": ""
   },
   "web": {

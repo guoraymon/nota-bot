@@ -170,7 +170,7 @@ describe("createPromptTaskHandler", () => {
 
     const silentResult = await handler.execute(
       { prompt: "检查提交", systemPromptFile: "personas/demo.md", code: true },
-      makeCtx()
+      makeCtx({ lastResultSummary: "上次发现潜在严重问题" })
     );
     expect(silentResult).toEqual({ silent: true });
     expect(capturedOptions?.ephemeral).toBe(true);
@@ -178,6 +178,8 @@ describe("createPromptTaskHandler", () => {
     expect(capturedOptions?.turnId).toBeUndefined();
     expect(capturedPrompt).toContain(SILENT_OUTPUT_MARKER);
     expect(capturedPrompt).not.toContain("mark_run_silent");
+    expect(capturedPrompt).not.toContain("上次发现潜在严重问题");
+    expect(capturedPrompt).not.toContain("上一次运行结果摘要");
 
     nextReply = "### 发现严重缺陷\n- details";
     const reportResult = await handler.execute({ prompt: "检查提交", code: true }, makeCtx());

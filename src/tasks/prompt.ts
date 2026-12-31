@@ -130,7 +130,7 @@ export function createPromptTaskHandler(
 
       sections.push("", "[任务指令]", config.prompt);
 
-      if (ctx.lastResultSummary) {
+      if (!isCodeMode && ctx.lastResultSummary) {
         sections.push(
           "",
           "[上一次运行结果摘要（仅供参考，避免重复）]",
