@@ -411,4 +411,170 @@ describe("schedule MCP tools", () => {
       store.close();
     }
   });
+
+  test("schedule_get returns full prompt and enforces visibility boundary", async () => {
+    const now = Date.parse("2026-12-29T01:00:00Z");
+    const store = new ScheduleStore({ dbPath: ":memory:" });
+    const delivery = new OutboundDeliveryRegistry();
+    delivery.register("dingtalk", "main", { async send() {} });
+    const scheduler = new Scheduler({
+      store,
+      delivery,
+      clock: () => now,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const tools = createScheduleTools({
+      store,
+      scheduler,
+      clock: () => now,
+      codeAgentEnabled: true,
+    });
+    const byName = new Map(tools.map((t) => [t.name, t]));
+    try {
+      const ctxG1 = makeCtx();
+      const longPrompt = `审查规则：\n${"细节条款\n".repeat(300)}结束`;
+      const createRes = await byName.get("schedule_create")!.handler(
+        {
+          name: "代码巡检",
+          schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
+          prompt: longPrompt,
+          code: true,
+        },
+        ctxG1
+      );
+      expect(createRes).toContain("模式：代码助手");
+      const jobId = createRes.match(/\((job_[0-9a-f]+)\)/)![1]!;
+
+      const listRes = await byName.get("schedule_list")!.handler({}, ctxG1);
+      expect(listRes).toContain("code");
+
+      const getRes = await byName.get("schedule_get")!.handler({ id: jobId }, ctxG1);
+      expect(getRes).toContain("代码模式");
+      expect(getRes).toContain(longPrompt.trim());
+
+      // Different session cannot read it.
+      const ctxOther = makeCtx({
+        sessionId: "dingtalk-group-g2",
+        deliveryTarget: {
+          channel: "dingtalk",
+          channelKey: "main",
+          isGroup: true,
+          conversationId: "cid_g2",
+        },
+      });
+      expect(await byName.get("schedule_get")!.handler({ id: jobId }, ctxOther)).toContain("未找到");
+
+      // Config job targeting this conversation is readable via schedule_get.
+      store.saveJob({
+        id: "cfg_1",
+        name: "配置任务",
+        source: "config",
+        taskType: "prompt",
+        taskConfig: { prompt: "config prompt text" },
+        targets: [
+          {
+            channel: "dingtalk",
+            channelKey: "main",
+            isGroup: true,
+            conversationId: "cid_g1",
+          },
+        ],
+        schedule: { type: "cron", expr: "0 10 * * *", timezone: "Asia/Shanghai" },
+        timeoutMs: 600_000,
+        state: "active",
+        consecutiveFailures: 0,
+        createdAt: now,
+        updatedAt: now,
+      });
+      const cfgGet = await byName.get("schedule_get")!.handler({ id: "cfg_1" }, ctxG1);
+      expect(cfgGet).toContain("配置/只读");
+      expect(cfgGet).toContain("config prompt text");
+    } finally {
+      await scheduler.stop();
+      store.close();
+    }
+  });
+
+  test("schedule_create and schedule_update validate code mode availability and toggle cleanly", async () => {
+    const now = Date.parse("2026-12-29T01:00:00Z");
+    const store = new ScheduleStore({ dbPath: ":memory:" });
+    const delivery = new OutboundDeliveryRegistry();
+    delivery.register("dingtalk", "main", { async send() {} });
+    const scheduler = new Scheduler({
+      store,
+      delivery,
+      clock: () => now,
+      logger: { log: () => {}, warn: () => {}, error: () => {} },
+    });
+    const toolsDisabled = createScheduleTools({
+      store,
+      scheduler,
+      clock: () => now,
+      codeAgentEnabled: false,
+    });
+    const toolsEnabled = createScheduleTools({
+      store,
+      scheduler,
+      clock: () => now,
+      codeAgentEnabled: true,
+    });
+    const disabledByName = new Map(toolsDisabled.map((t) => [t.name, t]));
+    const enabledByName = new Map(toolsEnabled.map((t) => [t.name, t]));
+    try {
+      const ctx = makeCtx();
+      const rejectedCreate = await disabledByName.get("schedule_create")!.handler(
+        {
+          name: "bad",
+          schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
+          prompt: "检查代码",
+          code: true,
+        },
+        ctx
+      );
+      expect(rejectedCreate).toContain("未启用代码助手");
+
+      const created = await enabledByName.get("schedule_create")!.handler(
+        {
+          name: "巡检",
+          schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
+          prompt: "初始提示词",
+        },
+        ctx
+      );
+      const jobId = created.match(/\((job_[0-9a-f]+)\)/)![1]!;
+
+      const rejectedUpdate = await disabledByName.get("schedule_update")!.handler(
+        { id: jobId, code: true },
+        ctx
+      );
+      expect(rejectedUpdate).toContain("未启用代码助手");
+
+      // Enable code mode
+      const enabledRes = await enabledByName.get("schedule_update")!.handler(
+        { id: jobId, code: true },
+        ctx
+      );
+      expect(enabledRes).toContain("已更新");
+      expect(store.getJob(jobId)?.taskConfig.code).toBe(true);
+      expect(store.getJob(jobId)?.taskConfig.prompt).toBe("初始提示词");
+
+      // Updating only prompt preserves code: true
+      await enabledByName.get("schedule_update")!.handler(
+        { id: jobId, prompt: "更新后的提示词" },
+        ctx
+      );
+      expect(store.getJob(jobId)?.taskConfig.code).toBe(true);
+      expect(store.getJob(jobId)?.taskConfig.prompt).toBe("更新后的提示词");
+
+      // Explicitly setting code: false removes the key
+      await enabledByName.get("schedule_update")!.handler(
+        { id: jobId, code: false },
+        ctx
+      );
+      expect("code" in (store.getJob(jobId)?.taskConfig ?? {})).toBe(false);
+    } finally {
+      await scheduler.stop();
+      store.close();
+    }
+  });
 });

@@ -113,11 +113,13 @@ const favourMiddleware = new FavourMiddleware({ store: favourStore });
 const memoryInjector = new MemorySnapshotInjector({ store: memoryStore });
 const memoryTurnRecorder = new MemoryTurnRecorder({ store: memoryStore });
 const memoryTools = createMemoryTools(memoryStore, () => undefined);
+const codeAgentEnabled = config.agent === "claude" || config.taskAgent === "claude";
 const scheduleTools = createScheduleTools({
   store: scheduleStore,
   scheduler,
   workdayCalendar,
   safety,
+  codeAgentEnabled,
 });
 const changelogTool = createChangelogTool();
 const videoCache = new VideoCache();
@@ -285,7 +287,9 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   videoTools.attachVision((images, opts) => piMain.describeImages(images, opts));
   taskController.attachMain(piMain, toolServer);
   web.controller?.attachMain(piMain, toolServer);
-  scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
+  scheduler.registerHandler(
+    createPromptTaskHandler({ agent: piMain, codeAgent: claude, toolServer, safety, workdayCalendar })
+  );
 
   dreamAgent = piMain;
   agent = wrapPiWithTools(piMain, toolServer, (sessionId, trimmed) => {
@@ -330,7 +334,9 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   dreamAgent = claudeMain;
   agent = memoryInjector.wrap(claudeMain);
   codeReviewClaude = claudeMain;
-  scheduler.registerHandler(createPromptTaskHandler({ agent: claudeMain, safety }));
+  scheduler.registerHandler(
+    createPromptTaskHandler({ agent: claudeMain, codeAgent: claudeMain, safety, workdayCalendar })
+  );
   console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
 } else {
   if (!codeReviewClaude && codeReviewRepoPaths.length > 0) {
@@ -390,7 +396,9 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   videoTools.attachVision((images, opts) => piMain.describeImages(images, opts));
   web.controller?.attachMain(piMain, toolServer);
   dreamAgent = piMain;
-  scheduler.registerHandler(createPromptTaskHandler({ agent: piMain, toolServer, safety }));
+  scheduler.registerHandler(
+    createPromptTaskHandler({ agent: piMain, toolServer, safety, workdayCalendar })
+  );
   agent = wrapPiWithTools(
     piMain,
     toolServer,

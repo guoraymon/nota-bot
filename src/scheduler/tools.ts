@@ -29,6 +29,7 @@ export interface ScheduleToolsOptions {
   readonly workdayCalendar?: CnWorkdayCalendar;
   readonly safety?: SafetyGuard;
   readonly maxActivePerSession?: number;
+  readonly codeAgentEnabled?: boolean;
   readonly clock?: () => number;
 }
 
@@ -161,6 +162,11 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
             type: "string",
             description: "Self-contained instruction to execute when the job fires.",
           },
+          code: {
+            type: "boolean",
+            description:
+              "If true, execute the prompt with the read-only code assistant (can inspect repositories and run read-only git commands such as git fetch/log/diff/show).",
+          },
         },
         required: ["name", "schedule", "prompt"],
         additionalProperties: false,
@@ -174,6 +180,13 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           return "创建失败：任务名称不能为空。";
         }
 
+        if (args.code !== undefined && typeof args.code !== "boolean") {
+          return "创建失败：code 必须是布尔值。";
+        }
+        if (args.code === true && !options.codeAgentEnabled) {
+          return "创建失败：当前未启用代码助手，无法创建代码模式（code）定时任务。";
+        }
+
         const activeCount = options.store.listJobs({
           source: "chat",
           sessionId: ctx.sessionId,
@@ -185,12 +198,16 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
 
         const now = clock();
         let rule: ScheduleRule;
-        let promptCfg: { prompt: string; systemPromptFile?: string };
+        let promptCfg: { prompt: string; systemPromptFile?: string; code?: boolean };
         try {
           rule = parseRuleInput(args.schedule);
           validateRule(rule, { now, isWorkday });
           promptCfg = validatePromptTaskConfig(
-            { prompt: args.prompt, systemPromptFile: ctx.systemPromptFile },
+            {
+              prompt: args.prompt,
+              systemPromptFile: ctx.systemPromptFile,
+              code: args.code === true ? true : undefined,
+            },
             options.safety
           );
         } catch (err) {
@@ -206,6 +223,7 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           taskConfig: {
             prompt: promptCfg.prompt,
             ...(promptCfg.systemPromptFile ? { systemPromptFile: promptCfg.systemPromptFile } : {}),
+            ...(promptCfg.code ? { code: true } : {}),
           },
           sessionId: ctx.sessionId,
           creatorUserId: ctx.actor?.userId,
@@ -224,12 +242,18 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
 
         const tz = rule.type === "cron" ? rule.timezone : DEFAULT_TIMEZONE;
         const preview = upcomingRuns(rule, now, 3, isWorkday).map((ts) => formatTs(ts, tz));
-        return [
+        const lines = [
           `已创建定时任务 (${job.id})「${job.name}」`,
           `- 规则：${formatScheduleRule(rule)}`,
+        ];
+        if (promptCfg.code) {
+          lines.push("- 模式：代码助手");
+        }
+        lines.push(
           `- 接下来触发：${preview.join(" / ") || "无"}`,
-          "请用自然语言向用户复述确认任务内容、时间与时区。",
-        ].join("\n");
+          "请用自然语言向用户复述确认任务内容、时间与时区。"
+        );
+        return lines.join("\n");
       },
     },
     {
@@ -267,13 +291,69 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
           .map((j) => {
             const tz = j.schedule.type === "cron" ? j.schedule.timezone : DEFAULT_TIMEZONE;
             const nextStr = j.nextRunAt ? formatTs(j.nextRunAt, tz) : "无";
+            const isCode = j.taskType === "prompt" && j.taskConfig.code === true;
             const meta =
               j.source === "config"
-                ? `${j.state} · 配置/只读 · ${j.taskType}`
-                : `${j.state}`;
+                ? `${j.state} · 配置/只读 · ${j.taskType}${isCode ? "/code" : ""}`
+                : isCode
+                  ? `${j.state} · code`
+                  : `${j.state}`;
             return `- (${j.id}) 「${j.name}」 [${meta}] ${formatScheduleRule(j.schedule)} | 下次：${nextStr} | 最近：${j.lastStatus ?? "未运行"}`;
           })
           .join("\n");
+      },
+    },
+    {
+      name: "schedule_get",
+      scopes: ["chat"],
+      annotations: { readOnlyHint: true },
+      description:
+        "Inspect full details and complete prompt text of a scheduled job visible to the current chat session. Always call this before editing an existing prompt so no rules are lost.",
+      inputSchema: {
+        type: "object",
+        properties: {
+          id: {
+            type: "string",
+            description: "Job ID to inspect.",
+          },
+        },
+        required: ["id"],
+        additionalProperties: false,
+      },
+      handler: (args, ctx) => {
+        if (!ctx) {
+          return "当前缺少会话上下文，无法查询定时任务详情。";
+        }
+        const id = typeof args.id === "string" ? args.id.trim() : "";
+        if (!id) {
+          return "请提供定时任务 ID（可先调用 schedule_list 查询）。";
+        }
+        const job = options.store.getJob(id);
+        if (!job || !isJobVisibleToSession(job, ctx)) {
+          return `未找到当前会话的定时任务：${id}`;
+        }
+
+        const tz = job.schedule.type === "cron" ? job.schedule.timezone : DEFAULT_TIMEZONE;
+        const isCode = job.taskType === "prompt" && job.taskConfig.code === true;
+        const lines = [
+          `定时任务 (${job.id})「${job.name}」`,
+          `- 状态：${job.state}${job.source === "config" ? "（配置/只读）" : ""}`,
+          `- 类型：${job.taskType}${isCode ? "（代码模式）" : ""}`,
+          `- 规则：${formatScheduleRule(job.schedule)}`,
+          `- 下次触发：${job.nextRunAt ? formatTs(job.nextRunAt, tz) : "无"}`,
+          `- 最近运行：${job.lastRunAt ? `${formatTs(job.lastRunAt, tz)} (${job.lastStatus ?? "未知"})` : "未运行"}`,
+        ];
+
+        if (job.taskType === "prompt" && typeof job.taskConfig.prompt === "string") {
+          lines.push("", "提示词：", job.taskConfig.prompt);
+        } else {
+          lines.push("", "任务配置：", JSON.stringify(job.taskConfig, null, 2));
+        }
+
+        if (job.lastResultSummary?.trim()) {
+          lines.push("", `上次结果摘要：${job.lastResultSummary.trim()}`);
+        }
+        return lines.join("\n");
       },
     },
     {
@@ -389,6 +469,10 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
             additionalProperties: false,
           },
           prompt: { type: "string", description: "New self-contained prompt." },
+          code: {
+            type: "boolean",
+            description: "Switch whether this prompt task runs with the read-only code assistant.",
+          },
           state: { type: "string", enum: ["active", "paused"] },
         },
         required: ["id"],
@@ -423,15 +507,32 @@ export function createScheduleTools(options: ScheduleToolsOptions): McpToolDefin
             schedule = parseRuleInput(args.schedule);
             validateRule(schedule, { now, isWorkday });
           }
-          if (args.prompt !== undefined) {
+          if (args.code !== undefined) {
+            if (typeof args.code !== "boolean") {
+              throw new Error("code 必须是布尔值");
+            }
+            if (args.code === true && !options.codeAgentEnabled) {
+              throw new Error("当前未启用代码助手，无法启用代码模式（code）");
+            }
+          }
+          if (args.prompt !== undefined || args.code !== undefined) {
+            const nextCode =
+              args.code !== undefined ? args.code : job.taskConfig.code === true;
             const validated = validatePromptTaskConfig(
               {
-                prompt: args.prompt,
+                prompt: args.prompt !== undefined ? args.prompt : job.taskConfig.prompt,
                 systemPromptFile: job.taskConfig.systemPromptFile,
+                code: nextCode ? true : undefined,
               },
               options.safety
             );
-            taskConfig = { ...taskConfig, prompt: validated.prompt };
+            const rest: Record<string, unknown> = { ...taskConfig };
+            delete rest.code;
+            taskConfig = {
+              ...rest,
+              prompt: validated.prompt,
+              ...(validated.code ? { code: true } : {}),
+            };
           }
           if (args.state === "active" || args.state === "paused") {
             state = args.state;

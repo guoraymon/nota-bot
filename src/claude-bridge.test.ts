@@ -667,4 +667,30 @@ describe("ClaudeBridge sandbox cwd isolation", () => {
     expect(sessions["s-legacy"]?.initialized).toBe(true);
     expect(sessions["s-legacy"]?.cwd).toBe(resolveClaudeSandboxCwd(dir));
   });
+
+  it("includes read-only git fetch commands in default allowed tools without relaxing write denies", async () => {
+    const dir = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-default-tools",
+      `process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(process.argv.slice(2)) }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+    const args = JSON.parse(await bridge.ask("s-fetch-tools", "hello")) as string[];
+
+    const allowedIdx = args.indexOf("--allowedTools");
+    expect(allowedIdx).toBeGreaterThanOrEqual(0);
+    const allowed = (args[allowedIdx + 1] ?? "").split(",");
+    expect(allowed).toContain("Bash(git fetch:*)");
+    expect(allowed).toContain("Bash(git -C * fetch*)");
+
+    const settingsFile = readdirSync(join(dir, ".claude")).find(
+      (f) => f.startsWith("settings-") && f.endsWith(".json")
+    );
+    const settings = JSON.parse(readFileSync(join(dir, ".claude", settingsFile!), "utf8")) as {
+      permissions: { deny: string[] };
+    };
+    expect(settings.permissions.deny).toContain("Edit");
+    expect(settings.permissions.deny).toContain("Write");
+  });
 });
