@@ -5,8 +5,7 @@
   "private": true,
   "scripts": {
     "typecheck": "bun check",
-    "smoke:mcp": "bun run scripts/smoke-mcp.ts",
-    "review": "bun run scripts/run-code-review.ts"
+    "smoke:mcp": "bun run scripts/smoke-mcp.ts"
   },
   "devDependencies": {
     "@types/bun": "latest"

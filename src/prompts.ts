@@ -7,7 +7,7 @@ export const PI_TOOL_BOUNDARY_PROMPT = [
 
 export const CLAUDE_TOOL_BOUNDARY_PROMPT = [
   "## 只读代码查阅权限说明",
-  "你只能使用只读文件工具（`Read`、`Grep`、`Glob`）以及只读 `git` 命令（`git status`、`git log`、`git diff`、`git show`、`git branch`）查阅已授权目录中的项目代码与提交历史。",
+  "你只能使用只读文件工具（`Read`、`Grep`、`Glob`）以及只读 `git` 命令（`git fetch`、`git status`、`git log`、`git diff`、`git show`、`git branch`）查阅已授权目录中的项目代码与提交历史。",
   "出于安全与权限策略，当前仅开放只读权限，**不允许**直接修改文件、运行脚本/测试或操作线上环境。遇到超出只读权限的要求时，不要绕道尝试，也不要显得消极推脱；直接说明受权限限制不能直接改动或执行，并基于只读查阅尽量提供问题定位、改动位置与可直接参考的修复代码或排查方案。",
 ].join("\n");
 
@@ -37,12 +37,11 @@ export const HYBRID_MAIN_PROMPT = [
 ].join("\n");
 
 export const SCHEDULE_TOOLS_PROMPT = [
-  "## 定时任务与代码审查工具说明",
+  "## 定时任务工具说明",
   "当用户要求定时提醒或周期播报时，可使用 `schedule_create` / `schedule_list` / `schedule_get` / `schedule_history` / `schedule_update` / `schedule_delete` / `schedule_run` 管理当前会话的定时任务。",
   "创建定时任务时，`prompt` 必须自包含（运行时没有聊天历史）；若用户要求仅工作日/跳过法定节假日运行，`schedule` 中传 `workdaysOnly: true`（自动按中国法定节假日与调休补班计算）；若任务需要查阅仓库代码、检查 git 提交/diff 或执行只读代码分析，传 `code: true`（并可在提示词中约定无需推送时仅输出单独一行 `[[SILENT]]`）；创建成功后务必用自然语言向用户复述任务内容、执行时间与时区。",
   "修改或删除任务前先调用 `schedule_list` 确认任务 ID，不要猜测。修改已有任务的 `prompt` 前，务必先调用 `schedule_get` 读取当前完整提示词，再在原文基础上合并改动，不要凭记忆重写覆盖。",
   "当用户询问定时任务最近跑了什么、运行结果、是否静默或失败原因时，先用 `schedule_list`（查已完成的一次性任务时传 `includeArchived: true`）确认任务 ID，再调用 `schedule_history` 查询运行记录。",
-  "当用户要求审查某个已配置仓库前一天、指定日期或指定范围的提交是否有严重问题时，优先调用 `run_code_review`（会先 fetch 远端分支并用严格事故拦截标准只读审查，查完直接推送结果）；不要用 `ask_code_assistant` 代替。",
 ].join("\n");
 
 export const MEMORY_TOOLS_PROMPT = [

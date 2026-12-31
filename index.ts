@@ -41,12 +41,6 @@ import { CnWorkdayCalendar } from "./src/scheduler/workday-calendar";
 import { SessionHistoryReader } from "./src/session-history";
 import { StickerLibrary } from "./src/stickers";
 import { createTaskAgentController } from "./src/task-agent";
-import {
-  createCodeReviewHandler,
-  createCodeReviewTool,
-  validateCodeReviewConfig,
-  type CodeReviewToolTarget,
-} from "./src/tasks/code-review";
 import { createPromptTaskHandler } from "./src/tasks/prompt";
 import { createVideoTools, VIDEO_TOOLS_PROMPT, VideoCache } from "./src/media";
 import {
@@ -165,26 +159,8 @@ function wrapPiWithTools(
   });
 }
 
-const codeReviewTargets: CodeReviewToolTarget[] = [];
-for (const s of config.schedules ?? []) {
-  if (s.type !== "code_review") continue;
-  try {
-    codeReviewTargets.push({
-      id: s.id,
-      name: s.name,
-      config: validateCodeReviewConfig(s.config),
-      timeZone: s.schedule.type === "cron" ? s.schedule.timezone : undefined,
-      timeoutMs: s.timeoutMs,
-    });
-  } catch (err) {
-    console.warn(`[CodeReview] skipped invalid schedule "${s.id}":`, err);
-  }
-}
-
 let agent: AgentBridge;
 let dreamAgent: AgentBridge;
-let codeReviewClaude: ClaudeBridge | undefined;
-const codeReviewRepoPaths = codeReviewTargets.map((t) => t.config.repoPath);
 
 function createClaudeSubtaskBridge(allowedPaths: string[]): ClaudeBridge {
   return new ClaudeBridge({
@@ -236,9 +212,8 @@ function createOptionalWebBundle(defaultEnabled: boolean): {
 }
 
 if (config.agent === "pi" && config.taskAgent === "claude") {
-  const allowedPaths = Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths]));
+  const allowedPaths = config.allowedPaths ?? [];
   const claude = createClaudeSubtaskBridge(allowedPaths);
-  codeReviewClaude = claude;
 
   const web = createOptionalWebBundle(true);
   const taskController = createTaskAgentController(claude, {
@@ -251,9 +226,6 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     ...videoTools.tools,
     ...web.tools,
     changelogTool,
-    ...(codeReviewTargets.length > 0
-      ? [createCodeReviewTool({ agent: claude, targets: codeReviewTargets })]
-      : []),
   ]);
   const mcpEndpoint = toolServer.start();
   stoppers.push(() => toolServer.stop());
@@ -333,17 +305,11 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
   });
   dreamAgent = claudeMain;
   agent = memoryInjector.wrap(claudeMain);
-  codeReviewClaude = claudeMain;
   scheduler.registerHandler(
     createPromptTaskHandler({ agent: claudeMain, codeAgent: claudeMain, safety, workdayCalendar })
   );
   console.log(`Using ClaudeBridge (${allowedPaths.length} allowed path(s))`);
 } else {
-  if (!codeReviewClaude && codeReviewRepoPaths.length > 0) {
-    codeReviewClaude = createClaudeSubtaskBridge(
-      Array.from(new Set([...(config.allowedPaths ?? []), ...codeReviewRepoPaths]))
-    );
-  }
   const web = createOptionalWebBundle(false);
   const tools: McpToolDefinition[] = [
     ...memoryTools,
@@ -351,9 +317,6 @@ if (config.agent === "pi" && config.taskAgent === "claude") {
     ...videoTools.tools,
     ...web.tools,
     changelogTool,
-    ...(codeReviewClaude && codeReviewTargets.length > 0
-      ? [createCodeReviewTool({ agent: codeReviewClaude, targets: codeReviewTargets })]
-      : []),
   ];
   let workspacePrompt: string | undefined;
   if (config.allowedPaths && config.allowedPaths.length > 0) {
@@ -518,12 +481,6 @@ for (const [idx, channel] of enabledChannels.entries()) {
     });
     stoppers.push(() => dingtalk.stop());
   }
-}
-
-if (codeReviewClaude) {
-  scheduler.registerHandler(
-    createCodeReviewHandler({ agent: codeReviewClaude, workdayCalendar })
-  );
 }
 
 if (config.schedules && config.schedules.length > 0) {

@@ -1,6 +1,6 @@
 # nota-bot
 
-轻量级单进程 IM Agent 机器人（Bun + TypeScript），支持钉钉 Stream 与 QQ 官方通道、双 Agent 异步分工（`pi` 主对话 + `claude` 只读代码子助手）、长期记忆、定时任务、代码审查及本地管理后台。
+轻量级单进程 IM Agent 机器人（Bun + TypeScript），支持钉钉 Stream 与 QQ 官方通道、双 Agent 异步分工（`pi` 主对话 + `claude` 只读代码子助手）、长期记忆、定时任务及本地管理后台。
 
 ## 快速开始
 
@@ -17,7 +17,6 @@ bun run index.ts
 bun run typecheck   # TypeScript 类型检查
 bun test            # 运行全部单元测试
 bun run smoke:mcp   # MCP 本地工具冒烟测试
-bun run review      # 手动运行 code_review（支持 --job <id> --date YYYY-MM-DD --range <git-range> --dry-run --verbose）
 ```
 
 ## 架构概览
@@ -28,7 +27,7 @@ bun run review      # 手动运行 code_review（支持 --job <id> --date YYYY-M
 - `src/dingtalk.ts` / `src/dingtalk-api.ts` / `src/dingtalk-parser.ts` / `src/dingtalk-format.ts`：钉钉 Stream 接入、引用/卡片解析、长文分块与 webhook 失效自动回退主动推送。
 - `src/channels/qq.ts`：QQ C2C 通道接入。
 - `src/memory/`：SQLite 长期记忆（作用域隔离、`owners` 权限控制、新会话首轮快照注入）。
-- `src/scheduler/` + `src/tasks/`：SQLite 定时任务调度（cron / 一次性、补跑合并、防重入、熔断停用、代码审查与通用 prompt 任务）。
+- `src/scheduler/` + `src/tasks/`：SQLite 定时任务调度（cron / 一次性、补跑合并、防重入、熔断停用、通用 prompt 定时任务并支持只读代码模式）。
 - `src/admin-server.ts` / `src/admin-ui.ts`：本地管理后台（对话历史、定时任务、记忆管理），支持 Token 鉴权。
 
 ## 聊天内置指令

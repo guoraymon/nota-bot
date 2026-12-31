@@ -91,18 +91,18 @@ describe("ScheduleStore", () => {
           {
             id: "review_backend",
             name: "Backend Review",
-            type: "code_review",
+            type: "prompt",
             schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
             targets: [{ channel: "dingtalk", isGroup: true, conversationId: "cid_1" }],
-            config: { repoPath: "/repo" },
+            config: { prompt: "check backend", code: true },
           },
           {
             id: "stale_job",
             name: "Stale",
-            type: "code_review",
+            type: "prompt",
             schedule: { type: "cron", expr: "0 10 * * *", timezone: "Asia/Shanghai" },
             targets: [],
-            config: {},
+            config: { prompt: "stale task" },
           },
         ],
         t0
@@ -119,10 +119,10 @@ describe("ScheduleStore", () => {
             id: "review_backend",
             name: "Backend Daily Review",
             enabled: true,
-            type: "code_review",
+            type: "prompt",
             schedule: { type: "cron", expr: "0 9 * * *", timezone: "Asia/Shanghai" },
             targets: [{ channel: "dingtalk", isGroup: true, conversationId: "cid_1" }],
-            config: { repoPath: "/repo" },
+            config: { prompt: "check backend", code: true },
           },
         ],
         t0 + 20
@@ -183,10 +183,10 @@ describe("ScheduleStore", () => {
             {
               id: "review_1",
               name: "Review",
-              type: "code_review",
+              type: "prompt",
               schedule: { type: "cron", expr: "30 9 * * *", timezone: "Asia/Shanghai" },
               targets: [],
-              config: {},
+              config: { prompt: "review" },
             },
           ],
           friAfter
@@ -199,7 +199,7 @@ describe("ScheduleStore", () => {
             {
               id: "review_1",
               name: "Review",
-              type: "code_review",
+              type: "prompt",
               schedule: {
                 type: "cron",
                 expr: "30 9 * * *",
@@ -207,7 +207,7 @@ describe("ScheduleStore", () => {
                 workdaysOnly: true,
               },
               targets: [],
-              config: {},
+              config: { prompt: "review" },
             },
           ],
           friAfter

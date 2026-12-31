@@ -135,11 +135,11 @@ describe("schedule MCP tools", () => {
     const byName = new Map(tools.map((t) => [t.name, t]));
     try {
       store.saveJob({
-        id: "daily-review-king",
-        name: "每日代码审查（老爷后端）",
+        id: "daily-review-backend",
+        name: "每日代码审查",
         source: "config",
-        taskType: "code_review",
-        taskConfig: {},
+        taskType: "prompt",
+        taskConfig: { prompt: "每日审查", code: true },
         targets: [
           {
             channel: "dingtalk",
@@ -158,13 +158,13 @@ describe("schedule MCP tools", () => {
       });
 
       const inTargetGroup = await byName.get("schedule_list")!.handler({}, makeCtx());
-      expect(inTargetGroup).toContain("daily-review-king");
+      expect(inTargetGroup).toContain("daily-review-backend");
       expect(inTargetGroup).toContain("配置/只读");
-      expect(inTargetGroup).toContain("code_review");
+      expect(inTargetGroup).toContain("prompt/code");
 
       // Config jobs cannot be deleted from chat.
       const delRes = await byName.get("schedule_delete")!.handler(
-        { id: "daily-review-king" },
+        { id: "daily-review-backend" },
         makeCtx()
       );
       expect(delRes).toContain("未找到");
@@ -218,11 +218,11 @@ describe("schedule MCP tools", () => {
 
       // Config job targeting g1
       store.saveJob({
-        id: "daily-review-king",
+        id: "daily-review-backend",
         name: "每日代码审查",
         source: "config",
-        taskType: "code_review",
-        taskConfig: {},
+        taskType: "prompt",
+        taskConfig: { prompt: "每日审查", code: true },
         targets: [
           {
             channel: "dingtalk",
@@ -241,12 +241,12 @@ describe("schedule MCP tools", () => {
       });
 
       // Empty history
-      expect(await historyTool.handler({ id: "daily-review-king" }, ctxU1)).toContain("暂无运行记录");
+      expect(await historyTool.handler({ id: "daily-review-backend" }, ctxU1)).toContain("暂无运行记录");
 
       // Populate diverse run records
       store.saveRun({
         id: "run_1",
-        jobId: "daily-review-king",
+        jobId: "daily-review-backend",
         trigger: "schedule",
         scheduledAt: baseTime - 400_000,
         startedAt: baseTime - 400_000,
@@ -256,7 +256,7 @@ describe("schedule MCP tools", () => {
       });
       store.saveRun({
         id: "run_2",
-        jobId: "daily-review-king",
+        jobId: "daily-review-backend",
         trigger: "schedule",
         scheduledAt: baseTime - 300_000,
         startedAt: baseTime - 300_000,
@@ -266,7 +266,7 @@ describe("schedule MCP tools", () => {
       });
       store.saveRun({
         id: "run_3",
-        jobId: "daily-review-king",
+        jobId: "daily-review-backend",
         trigger: "manual",
         scheduledAt: baseTime - 200_000,
         startedAt: baseTime - 200_000,
@@ -275,7 +275,7 @@ describe("schedule MCP tools", () => {
       });
       store.saveRun({
         id: "run_4",
-        jobId: "daily-review-king",
+        jobId: "daily-review-backend",
         trigger: "schedule",
         scheduledAt: baseTime - 100_000,
         startedAt: baseTime - 100_000,
@@ -285,7 +285,7 @@ describe("schedule MCP tools", () => {
       });
       store.saveRun({
         id: "run_5",
-        jobId: "daily-review-king",
+        jobId: "daily-review-backend",
         trigger: "schedule",
         scheduledAt: baseTime,
         startedAt: baseTime,
@@ -295,7 +295,7 @@ describe("schedule MCP tools", () => {
       });
 
       // Another group member in the same target group can inspect the config job history.
-      const fullRes = await historyTool.handler({ id: "daily-review-king" }, ctxU2);
+      const fullRes = await historyTool.handler({ id: "daily-review-backend" }, ctxU2);
       expect(fullRes).toContain("最近 5 次运行记录");
       expect(fullRes).toContain("状态：failed");
       expect(fullRes).toContain("耗时：500ms");
@@ -308,14 +308,14 @@ describe("schedule MCP tools", () => {
       expect(fullRes).toContain("漏跑次数：2");
 
       // Respects limit
-      const limitedRes = await historyTool.handler({ id: "daily-review-king", limit: 2 }, ctxU1);
+      const limitedRes = await historyTool.handler({ id: "daily-review-backend", limit: 2 }, ctxU1);
       expect(limitedRes).toContain("最近 2 次运行记录");
       expect(limitedRes).toContain("git fetch failed");
       expect(limitedRes).toContain("已审查 3 个提交，未发现严重问题");
       expect(limitedRes).not.toContain("跳过原因：overlap");
 
       // Other group is blocked
-      expect(await historyTool.handler({ id: "daily-review-king" }, ctxOtherGroup)).toContain("未找到");
+      expect(await historyTool.handler({ id: "daily-review-backend" }, ctxOtherGroup)).toContain("未找到");
 
       // Archived one-shot chat job with long output is visible and truncated properly
       store.saveJob({

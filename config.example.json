@@ -62,7 +62,7 @@
       "id": "daily-backend-review",
       "name": "每日后端代码审查",
       "enabled": false,
-      "type": "code_review",
+      "type": "prompt",
       "schedule": {
         "type": "cron",
         "expr": "30 9 * * *",
@@ -79,12 +79,8 @@
         }
       ],
       "config": {
-        "repoName": "backend",
-        "repoPath": "/path/to/your/backend",
-        "remote": "origin",
-        "branch": "main",
-        "rangeMode": "watermark",
-        "notifyOnEmpty": false
+        "code": true,
+        "prompt": "使用 git fetch 拉取目标仓库远端主分支，检查自上个工作日以来的新增提交是否存在会导致线上故障的确定性严重缺陷；若无新增提交或未发现严重问题，仅输出 [[SILENT]]。"
       }
     }
   ]
