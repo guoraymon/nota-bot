@@ -169,8 +169,12 @@ describe("createTaskAgentController", () => {
     const stubAgent: AgentBridge = {
       ask: () => Promise.resolve(findings),
     };
+    let seenSynthesisPrompt = "";
     const mainAgent: AgentBridge = {
-      ask: (_sid, prompt) => Promise.resolve(`summary:${prompt.length}`),
+      ask: (_sid, prompt) => {
+        seenSynthesisPrompt = prompt;
+        return Promise.resolve(`summary:${prompt.length}`);
+      },
     };
     const fakeToolServer = {
       registerTurn: () => undefined,
@@ -196,6 +200,8 @@ describe("createTaskAgentController", () => {
 
     await waitFor(() => messages.length === 1);
     expect(messages[0]).toStartWith("summary:");
+    expect(seenSynthesisPrompt).toContain("原样保留整个代码块");
+    expect(seenSynthesisPrompt).toContain(findings);
 
     const records = readJsonl(logDir);
     expect(records.map((r) => r.type)).toEqual(["started", "completed"]);
