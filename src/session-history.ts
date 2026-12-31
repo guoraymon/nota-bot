@@ -1,6 +1,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
+import { resolveClaudeSandboxCwd } from "./claude-bridge";
 
 export type HistorySource = "pi" | "claude";
 export type HistoryChannel = "qq" | "dingtalk" | "task" | "other";
@@ -416,7 +417,7 @@ interface CachedSummaryEntry {
 
 export class SessionHistoryReader {
   private readonly piSessionDir: string;
-  private readonly claudeProjectDir: string;
+  private readonly claudeProjectDirs: readonly string[];
   private readonly claudeSessionsMapPath: string;
   private readonly summaryCache = new Map<string, CachedSummaryEntry>();
 
@@ -429,9 +430,18 @@ export class SessionHistoryReader {
       ? resolve(options.piSessionDir)
       : join(home, ".pi", "agent", "sessions", encodePiCwd(piCwd));
 
-    this.claudeProjectDir = options.claudeProjectDir
-      ? resolve(options.claudeProjectDir)
-      : join(home, ".claude", "projects", encodeClaudeCwd(claudeCwd));
+    if (options.claudeProjectDir) {
+      this.claudeProjectDirs = [resolve(options.claudeProjectDir)];
+    } else {
+      const sandboxProjectDir = join(
+        home,
+        ".claude",
+        "projects",
+        encodeClaudeCwd(resolveClaudeSandboxCwd(claudeCwd))
+      );
+      const legacyProjectDir = join(home, ".claude", "projects", encodeClaudeCwd(claudeCwd));
+      this.claudeProjectDirs = Array.from(new Set([sandboxProjectDir, legacyProjectDir]));
+    }
 
     this.claudeSessionsMapPath = options.claudeSessionsMapPath
       ? resolve(options.claudeSessionsMapPath)
@@ -534,11 +544,19 @@ export class SessionHistoryReader {
     if (!sourceFilter || sourceFilter === "claude") {
       const mapMtimeMs = this.getFileMtime(this.claudeSessionsMapPath);
       const uuidMap = this.loadClaudeUuidMap();
-      for (const filePath of this.listJsonlFiles(this.claudeProjectDir)) {
-        seen.add(filePath);
-        const summary = this.loadCachedSummary(filePath, "claude", uuidMap, mapMtimeMs);
-        if (summary) {
-          summaries.push(summary);
+      const seenClaudeIds = new Set<string>();
+      for (const dir of this.claudeProjectDirs) {
+        for (const filePath of this.listJsonlFiles(dir)) {
+          const id = basename(filePath, ".jsonl");
+          if (seenClaudeIds.has(id)) {
+            continue;
+          }
+          seenClaudeIds.add(id);
+          seen.add(filePath);
+          const summary = this.loadCachedSummary(filePath, "claude", uuidMap, mapMtimeMs);
+          if (summary) {
+            summaries.push(summary);
+          }
         }
       }
     }
@@ -594,10 +612,14 @@ export class SessionHistoryReader {
       return parsePiFile(filePath);
     }
 
-    const filePath = join(this.claudeProjectDir, `${id}.jsonl`);
-    if (!existsSync(filePath)) return undefined;
     const uuidMap = this.loadClaudeUuidMap();
-    return parseClaudeFile(filePath, uuidMap);
+    for (const dir of this.claudeProjectDirs) {
+      const filePath = join(dir, `${id}.jsonl`);
+      if (existsSync(filePath)) {
+        return parseClaudeFile(filePath, uuidMap);
+      }
+    }
+    return undefined;
   }
 
   getStats(): HistoryStats {

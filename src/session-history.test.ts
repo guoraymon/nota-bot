@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { resolveClaudeSandboxCwd } from "./claude-bridge";
 import { encodeClaudeCwd, encodePiCwd, SessionHistoryReader } from "./session-history";
 
 describe("SessionHistoryReader", () => {
@@ -202,5 +203,63 @@ describe("SessionHistoryReader", () => {
     });
     writeFileSync(piFile, `${line1}\n${line2}\n${line3}\n`, "utf8");
     expect(reader.listSessions().sessions[0]?.messageCount).toBe(2);
+  });
+
+  test("reads Claude sessions from both sandbox and legacy project dirs", () => {
+    const home = join(root, "home");
+    const claudeCwd = join(root, "workspace");
+    const sandboxProjectDir = join(
+      home,
+      ".claude",
+      "projects",
+      encodeClaudeCwd(resolveClaudeSandboxCwd(claudeCwd))
+    );
+    const legacyProjectDir = join(home, ".claude", "projects", encodeClaudeCwd(claudeCwd));
+    const sessionsMapDir = join(claudeCwd, ".claude");
+    mkdirSync(sandboxProjectDir, { recursive: true });
+    mkdirSync(legacyProjectDir, { recursive: true });
+    mkdirSync(sessionsMapDir, { recursive: true });
+
+    const sandboxUuid = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    const legacyUuid = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    writeFileSync(
+      join(sessionsMapDir, "sessions.json"),
+      JSON.stringify({
+        "code-assistant-sandbox": { uuid: sandboxUuid, initialized: true },
+        "code-assistant-legacy": { uuid: legacyUuid, initialized: true },
+      }),
+      "utf8"
+    );
+
+    const makeSessionJsonl = (text: string, ts: string) =>
+      [
+        JSON.stringify({
+          type: "user",
+          uuid: "u1",
+          timestamp: ts,
+          message: { role: "user", content: text },
+        }),
+      ].join("\n");
+
+    writeFileSync(
+      join(sandboxProjectDir, `${sandboxUuid}.jsonl`),
+      makeSessionJsonl("new sandbox query", "2026-12-31T04:00:00.000Z"),
+      "utf8"
+    );
+    writeFileSync(
+      join(legacyProjectDir, `${legacyUuid}.jsonl`),
+      makeSessionJsonl("old legacy query", "2026-12-30T04:00:00.000Z"),
+      "utf8"
+    );
+
+    const reader = new SessionHistoryReader({ homeDir: home, claudeCwd });
+    const list = reader.listSessions({ source: "claude" });
+    expect(list.total).toBe(2);
+    expect(list.sessions.map((s) => s.sessionId)).toEqual([
+      "code-assistant-sandbox",
+      "code-assistant-legacy",
+    ]);
+    expect(reader.getSession("claude", sandboxUuid)?.messages[0]?.text).toBe("new sandbox query");
+    expect(reader.getSession("claude", legacyUuid)?.messages[0]?.text).toBe("old legacy query");
   });
 });

@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import {
   killProcessTree,
   TaskAbortedError,
@@ -31,9 +31,14 @@ export interface ClaudeBridgeOptions {
   workspacePrompt?: string;
 }
 
+export function resolveClaudeSandboxCwd(workspaceCwd: string): string {
+  return join(resolve(workspaceCwd), ".claude", "sandbox");
+}
+
 interface SessionEntry {
   uuid: string;
   initialized: boolean;
+  cwd?: string;
 }
 
 const DEFAULT_ALLOWED_TOOLS = [
@@ -63,6 +68,10 @@ const DEFAULT_DENY_PATH_PATTERNS = [
   ".claude/**",
   "personas/**",
   "filters/**",
+  ".memory/**",
+  ".schedule/**",
+  ".qq/**",
+  "logs/**",
 ] as const;
 
 const DEFAULT_DENY_TOOLS = [
@@ -195,6 +204,7 @@ export class ClaudeBridge implements AgentBridge {
     this.safety = options.safety;
     this.workspacePrompt = options.workspacePrompt;
 
+    mkdirSync(this.sandboxDir, { recursive: true });
     this.localSettingsPath = this.writeLocalSettings();
     this.defaultSystemPromptPath = this.writeMergedSystemPrompt(this.defaultPersonaFile);
     this.loadSessions();
@@ -202,6 +212,10 @@ export class ClaudeBridge implements AgentBridge {
 
   private get claudeDir(): string {
     return join(this.cwd, ".claude");
+  }
+
+  private get sandboxDir(): string {
+    return resolveClaudeSandboxCwd(this.cwd);
   }
 
   private get sessionsPath(): string {
@@ -217,7 +231,12 @@ export class ClaudeBridge implements AgentBridge {
       const data = JSON.parse(readFileSync(filePath, "utf8")) as Record<string, SessionEntry>;
       for (const [k, v] of Object.entries(data)) {
         if (v && typeof v.uuid === "string" && typeof v.initialized === "boolean") {
-          this.sessions.set(k, { uuid: v.uuid, initialized: v.initialized });
+          this.sessions.set(
+            k,
+            typeof v.cwd === "string"
+              ? { uuid: v.uuid, initialized: v.initialized, cwd: v.cwd }
+              : { uuid: v.uuid, initialized: v.initialized }
+          );
         }
       }
     } catch {
@@ -240,6 +259,7 @@ export class ClaudeBridge implements AgentBridge {
     const readToolRules = pathPatterns.flatMap((pattern) => [
       `Read(${pattern})`,
       `Grep(${pattern})`,
+      `Glob(${pattern})`,
     ]);
     const denyTools = deriveDenyTools(this.allowedTools);
     const settings = {
@@ -358,15 +378,21 @@ export class ClaudeBridge implements AgentBridge {
       throw new TaskAbortedError();
     }
 
+    const usingSandboxCwd = !options.cwd;
+    const effectiveCwd = options.cwd ? resolve(options.cwd) : this.sandboxDir;
+    if (usingSandboxCwd) {
+      mkdirSync(this.sandboxDir, { recursive: true });
+    }
+
     let entry: SessionEntry;
     if (options.ephemeral || options.bare) {
-      entry = { uuid: randomUUID(), initialized: false };
+      entry = { uuid: randomUUID(), initialized: false, cwd: effectiveCwd };
     } else {
       const existing = this.sessions.get(sessionId);
-      if (existing) {
+      if (existing && (!existing.initialized || existing.cwd === effectiveCwd)) {
         entry = existing;
       } else {
-        entry = { uuid: randomUUID(), initialized: false };
+        entry = { uuid: randomUUID(), initialized: false, cwd: effectiveCwd };
         this.sessions.set(sessionId, entry);
         this.saveSessions();
       }
@@ -432,7 +458,6 @@ export class ClaudeBridge implements AgentBridge {
       );
     }
 
-    const effectiveCwd = options.cwd ? resolve(options.cwd) : this.cwd;
     args.push("--settings", this.localSettingsPath);
 
     const images = (options.images ?? []).map((p) => resolve(p));
@@ -453,9 +478,19 @@ export class ClaudeBridge implements AgentBridge {
             .join("\n")}\n]\n\n${prompt}`
         : prompt;
 
+    const existingCeilings = process.env.GIT_CEILING_DIRECTORIES;
+    const spawnEnv = usingSandboxCwd
+      ? {
+          ...process.env,
+          GIT_CEILING_DIRECTORIES: [this.claudeDir, this.cwd, existingCeilings]
+            .filter((part): part is string => Boolean(part))
+            .join(delimiter),
+        }
+      : process.env;
+
     const proc = Bun.spawn([this.bin, ...args], {
       cwd: effectiveCwd,
-      env: process.env,
+      env: spawnEnv,
       stdin: new TextEncoder().encode(effectivePrompt),
       stdout: "pipe",
       stderr: "pipe",
@@ -557,6 +592,7 @@ export class ClaudeBridge implements AgentBridge {
 
       if (!options.ephemeral && !options.bare && !entry.initialized) {
         entry.initialized = true;
+        entry.cwd = effectiveCwd;
         this.saveSessions();
       }
 

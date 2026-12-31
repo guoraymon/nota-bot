@@ -1,9 +1,15 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { isAbortError, TaskExecutionError, type AgentRunMetrics } from "./agent-bridge";
-import { ClaudeBridge, deriveBuiltinTools, deriveDenyTools, parseClaudeJsonOutput } from "./claude-bridge";
+import {
+  ClaudeBridge,
+  deriveBuiltinTools,
+  deriveDenyTools,
+  parseClaudeJsonOutput,
+  resolveClaudeSandboxCwd,
+} from "./claude-bridge";
 
 const tempDirs: string[] = [];
 
@@ -578,5 +584,87 @@ describe("ClaudeBridge JSON output parsing", () => {
     expect(captured).toEqual({ numTurns: 12, costUsd: 1.5, subtype: "error_max_budget_usd" });
     const sessions = JSON.parse(readFileSync(join(dir, ".claude", "sessions.json"), "utf8"));
     expect(sessions["s-json-max-budget"].initialized).toBe(false);
+  });
+});
+
+describe("ClaudeBridge sandbox cwd isolation", () => {
+  it("runs default calls in .claude/sandbox with GIT_CEILING_DIRECTORIES and keeps explicit cwd untouched", async () => {
+    const dir = makeTempDir();
+    const customCwd = makeTempDir();
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-cwd-check",
+      `process.stdout.write(JSON.stringify({ cwd: process.cwd(), ceiling: process.env.GIT_CEILING_DIRECTORIES ?? "" }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+
+    const sandboxOut = JSON.parse(await bridge.ask("s-sandbox", "check")) as {
+      cwd: string;
+      ceiling: string;
+    };
+    const expectedSandbox = resolveClaudeSandboxCwd(dir);
+    expect(sandboxOut.cwd).toBe(expectedSandbox);
+    expect(sandboxOut.cwd).not.toBe(resolve(dir));
+    const ceilingParts = sandboxOut.ceiling.split(delimiter);
+    expect(ceilingParts).toContain(join(resolve(dir), ".claude"));
+    expect(ceilingParts).toContain(resolve(dir));
+
+    const customOut = JSON.parse(
+      await bridge.ask("s-custom-cwd", "check", { cwd: customCwd, ephemeral: true })
+    ) as { cwd: string; ceiling: string };
+    expect(customOut.cwd).toBe(resolve(customCwd));
+    expect(customOut.ceiling).not.toContain(resolve(dir));
+  });
+
+  it("denies Read/Grep/Glob for runtime state directories in generated settings", () => {
+    const dir = makeTempDir();
+    new ClaudeBridge({ bin: "non-existent-claude-bin", cwd: dir });
+    const settingsFile = readdirSync(join(dir, ".claude")).find(
+      (f) => f.startsWith("settings-") && f.endsWith(".json")
+    );
+    expect(settingsFile).toBeDefined();
+    const settings = JSON.parse(readFileSync(join(dir, ".claude", settingsFile!), "utf8")) as {
+      permissions: { deny: string[] };
+    };
+    for (const pattern of [".memory/**", ".schedule/**", ".qq/**", "logs/**"]) {
+      expect(settings.permissions.deny).toContain(`Read(${pattern})`);
+      expect(settings.permissions.deny).toContain(`Grep(${pattern})`);
+      expect(settings.permissions.deny).toContain(`Glob(${pattern})`);
+    }
+  });
+
+  it("resets legacy initialized sessions without matching cwd instead of passing --resume", async () => {
+    const dir = makeTempDir();
+    const claudeDir = join(dir, ".claude");
+    mkdirSync(claudeDir, { recursive: true });
+    const legacyUuid = "11111111-1111-1111-1111-111111111111";
+    writeFileSync(
+      join(claudeDir, "sessions.json"),
+      JSON.stringify({
+        "s-legacy": { uuid: legacyUuid, initialized: true },
+      }),
+      "utf8"
+    );
+
+    const fakeBin = await writeFakeClaude(
+      dir,
+      "fake-legacy-session",
+      `process.stdout.write(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: JSON.stringify(process.argv.slice(2)) }));\n`
+    );
+    const bridge = new ClaudeBridge({ bin: fakeBin, cwd: dir, timeoutMs: 10_000 });
+    const args = JSON.parse(await bridge.ask("s-legacy", "hello")) as string[];
+
+    expect(args).not.toContain("--resume");
+    const sessionIdx = args.indexOf("--session-id");
+    expect(sessionIdx).toBeGreaterThanOrEqual(0);
+    expect(args[sessionIdx + 1]).not.toBe(legacyUuid);
+
+    const sessions = JSON.parse(readFileSync(join(claudeDir, "sessions.json"), "utf8")) as Record<
+      string,
+      { uuid: string; initialized: boolean; cwd?: string }
+    >;
+    expect(sessions["s-legacy"]?.uuid).toBe(args[sessionIdx + 1]!);
+    expect(sessions["s-legacy"]?.initialized).toBe(true);
+    expect(sessions["s-legacy"]?.cwd).toBe(resolveClaudeSandboxCwd(dir));
   });
 });
